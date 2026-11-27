@@ -73,6 +73,7 @@ Options:
   --print-path, -p       Print selected/cloned project path instead of launching
   --audit REPO           Run SAST/SBOM/OSV security audit (add --ai for LLM triage)
   --sbom REPO            Export a CycloneDX 1.5 JSON SBOM for a local or remote repo
+  --no-guard             Skip the automatic pre-launch open-trap security gate
   --ask QUERY            Semantic LLM search across local + remote repos
   --summarize REPO       Generate/print AI summary for a repository
   --brief PROJECT        Generate a "where you left off" catch-up brief for a local repo
@@ -94,6 +95,7 @@ brief_target=""
 audit_target=""
 audit_with_ai=false
 sbom_target=""
+no_guard=false
 preview_mode=false
 detail_mode=false
 audit_mode=false
@@ -160,6 +162,10 @@ while (($# > 0)); do
       (($# < 2)) && { echo "Missing argument for $1" >&2; exit 1; }
       sbom_target="$2"
       shift 2
+      ;;
+    --no-guard)
+      no_guard=true
+      shift
       ;;
     --_fzf-list)
       fzf_list_mode=true
@@ -395,9 +401,10 @@ launch_project() {
       printf '%s\n' "$project_dir"
       ;;
     custom)
-      local expanded="${custom_cmd//\{dir\}/$(sh_quote "$project_dir")}"
-      expanded="${expanded//\{name\}/$(sh_quote "$selected")}"
-      eval "$expanded"
+      # Pass dir/name safely via env vars instead of string-interpolated eval
+      local safe_cmd="${custom_cmd//\{dir\}/\"\$DEV_PROJECT_DIR\"}"
+      safe_cmd="${safe_cmd//\{name\}/\"\$DEV_PROJECT_NAME\"}"
+      DEV_PROJECT_DIR="$project_dir" DEV_PROJECT_NAME="$selected" bash -c "$safe_cmd"
       ;;
     vscode)
       if ! command -v code >/dev/null 2>&1; then
@@ -607,11 +614,17 @@ elif [[ "$picked_kind" == "remote" ]]; then
   repo_auth_source="$(printf '%s' "$repo_json" | jq -r '.auth_source // ""')"
   repo_clone_url="$(printf '%s' "$repo_json" | jq -r '.clone_url')"
 
-  selected="$repo_name"
-  if [[ -e "$DEV_DIR/$selected" ]]; then
+  selected="${repo_name//[^a-zA-Z0-9._-]/_}"
+  selected="${selected#.}"
+  selected="${selected#-}"
+  if [[ -z "$selected" || -e "$DEV_DIR/$selected" ]]; then
     selected="${repo_full_name//\//-}"
+    selected="${selected//[^a-zA-Z0-9._-]/_}"
+    selected="${selected#.}"
+    selected="${selected#-}"
   fi
-  project_dir="$DEV_DIR/$selected"
+
+  project_dir="$(python3 "$CLI_PATH" validate-clone "$DEV_DIR" "$selected" "$repo_clone_url")" || exit 1
   if [[ -e "$project_dir" ]]; then
     echo "Target directory already exists: $project_dir" >&2
     exit 1
@@ -620,18 +633,26 @@ elif [[ "$picked_kind" == "remote" ]]; then
   echo "Cloning $repo_full_name ($repo_provider) into $project_dir..." >&2
   if [[ "$repo_provider" == "github" && "$repo_auth_source" == "gh" ]] && command -v gh >/dev/null 2>&1; then
     if [[ "$repo_host" == "github.com" ]]; then
-      gh repo clone "$repo_full_name" "$project_dir"
+      gh repo clone "$repo_full_name" "$project_dir" -- -c core.hooksPath=/dev/null
     else
-      gh repo clone "https://$repo_host/$repo_full_name" "$project_dir"
+      gh repo clone "https://$repo_host/$repo_full_name" "$project_dir" -- -c core.hooksPath=/dev/null
     fi
   elif [[ "$repo_provider" == "gitlab" && "$repo_auth_source" == "glab" ]] && command -v glab >/dev/null 2>&1; then
-    glab repo clone "$repo_full_name" "$project_dir"
+    glab repo clone "$repo_full_name" "$project_dir" -- -c core.hooksPath=/dev/null
   else
-    git clone "$repo_clone_url" "$project_dir"
+    git clone -c core.hooksPath=/dev/null -- "$repo_clone_url" "$project_dir"
   fi
 else
   echo "Unknown project type: $picked_kind" >&2
   exit 1
+fi
+
+# Silent-on-clean automatic pre-launch security gate (skip for --print-path or --no-guard)
+cfg_guard="$(cfg_get guard)"
+if [[ "$no_guard" != "true" && "$cfg_guard" != "false" && "$launcher_override" != "print" ]]; then
+  if ! python3 "$CLI_PATH" guard "$project_dir" "$selected"; then
+    exit 0
+  fi
 fi
 
 record_recent "$selected"

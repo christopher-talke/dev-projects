@@ -8,7 +8,9 @@ import datetime
 import json
 import os
 import re
+import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -75,8 +77,21 @@ def load_config() -> dict:
     return cfg
 
 
+def is_config_file_safe(path: str) -> bool:
+    """Refuse to execute commands from config files writable by group or others."""
+    if not os.path.isfile(path):
+        return True
+    try:
+        st = os.stat(path)
+        if st.st_uid != os.getuid():
+            return False
+        return (st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)) == 0
+    except OSError:
+        return False
+
+
 def resolve_secret(obj: dict, prefix: str = "token") -> str:
-    """Resolve a secret from _<prefix>, <prefix>, <prefix>_env, or <prefix>_cmd."""
+    """Resolve a secret from _<prefix>, <prefix>, <prefix>_env, or <prefix>_cmd (without shell=True)."""
     cached = obj.get(f"_{prefix}")
     if cached:
         return str(cached).strip()
@@ -89,10 +104,15 @@ def resolve_secret(obj: dict, prefix: str = "token") -> str:
             return val
     cmd = obj.get(f"{prefix}_cmd")
     if cmd:
+        if not is_config_file_safe(config_path()) or not is_config_file_safe(legacy_origins_path()):
+            return ""
         try:
+            argv = shlex.split(str(cmd))
+            if not argv:
+                return ""
             proc = subprocess.run(
-                str(cmd),
-                shell=True,
+                argv,
+                shell=False,
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -1030,9 +1050,14 @@ def fetch_and_save_cache(cache_file: str):
 
 def atomic_write_json(path: str, data: dict):
     dir_name = os.path.dirname(path)
-    os.makedirs(dir_name, exist_ok=True)
+    os.makedirs(dir_name, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(dir_name, 0o700)
+    except OSError:
+        pass
     fd, tmp_path = tempfile.mkstemp(prefix=".tmp.", dir=dir_name)
     try:
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh)
         os.replace(tmp_path, path)

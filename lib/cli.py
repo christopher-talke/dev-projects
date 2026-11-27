@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 
 # Ensure parent directory is importable so `lib.*` works regardless of CWD
@@ -13,9 +14,9 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 from lib.llm import generate_catchup_brief, semantic_search_repos, summarize_repo  # noqa: E402
-from lib.origins import SCHEMA_VERSION, fetch_and_save_cache, load_config  # noqa: E402
+from lib.origins import SCHEMA_VERSION, config_path, fetch_and_save_cache, is_config_file_safe, load_config  # noqa: E402
 from lib.security import export_cyclonedx_sbom, scan_local_repo, scan_remote_repo  # noqa: E402
-from lib.ui import collect_catalog, decode_meta, render_audit, render_detail, render_list, render_preview, show_origins_info  # noqa: E402
+from lib.ui import collect_catalog, decode_meta, render_audit, render_detail, render_list, render_preview, run_trust_gate, show_origins_info  # noqa: E402
 
 
 def cmd_ask(dev_dir: str, state_file: str, remote_cache_file: str, query: str):
@@ -74,10 +75,31 @@ def cmd_ask(dev_dir: str, state_file: str, remote_cache_file: str, query: str):
             print(f"    {item['reason']}")
 
 
+def validate_clone_params(dev_dir: str, folder_name: str, clone_url: str) -> tuple[bool, str]:
+    """Validate repo folder name and clone URL to prevent path traversal and git argument/ext:: injection."""
+    if not folder_name or folder_name.startswith((".", "-")) or "/" in folder_name or "\\" in folder_name or ".." in folder_name:
+        return (False, f"Unsafe repository folder name rejected: {folder_name!r}")
+    real_dev = os.path.realpath(dev_dir)
+    real_target = os.path.realpath(os.path.join(real_dev, folder_name))
+    if not real_target.startswith(real_dev + os.sep):
+        return (False, f"Target path escapes projects directory: {real_target}")
+    url = (clone_url or "").strip()
+    if not url or url.startswith("-") or url.lower().startswith("ext::"):
+        return (False, f"Unsafe clone URL rejected: {url!r}")
+    if not re.match(r"^(?:https://|ssh://|git@[A-Za-z0-9._-]+:)", url):
+        return (False, f"Unsupported clone URL scheme (only https://, ssh://, git@host: allowed): {url!r}")
+    return (True, real_target)
+
+
 def cmd_get_config_val(key: str):
     cfg = load_config()
     val = cfg.get(key, "")
-    if isinstance(val, (dict, list)):
+    if key == "open_cmd" and val and not is_config_file_safe(config_path()):
+        sys.stderr.write("dev-project: ignoring open_cmd because config.json is group/world-writable\n")
+        return
+    if isinstance(val, bool):
+        print("true" if val else "false")
+    elif isinstance(val, (dict, list)):
         print(json.dumps(val))
     elif val is not None:
         print(val)
@@ -196,6 +218,15 @@ def main():
         sys.exit(1)
     elif cmd == "config-get":
         cmd_get_config_val(sys.argv[2])
+    elif cmd == "guard":
+        ok = run_trust_gate(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else os.path.basename(sys.argv[2]))
+        sys.exit(0 if ok else 2)
+    elif cmd == "validate-clone":
+        ok, msg = validate_clone_params(sys.argv[2], sys.argv[3], sys.argv[4])
+        if not ok:
+            sys.stderr.write(f"{msg}\n")
+            sys.exit(1)
+        print(msg)
     else:
         sys.stderr.write(f"Unknown command: {cmd}\n")
         sys.exit(1)

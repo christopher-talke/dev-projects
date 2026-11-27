@@ -27,7 +27,13 @@ from .origins import (
     read_git_remotes,
     rel_time,
 )
-from .security import scan_local_repo, scan_remote_repo
+from .security import (
+    is_trusted_fingerprint,
+    record_trusted_fingerprint,
+    scan_local_repo,
+    scan_open_traps,
+    scan_remote_repo,
+)
 
 
 def project_mtime(path: str) -> float:
@@ -832,7 +838,7 @@ def _run_pager(entries: list, open_url: str = "", extra_handler=None, extra_hint
                 break
             if ch in (b"q", b"Q", b"i", b"I", b"\r", b"\n", b"\x03"):
                 break
-            if ch in (b"o", b"O") and open_url and shutil.which("xdg-open"):
+            if ch in (b"o", b"O") and open_url and open_url.startswith(("https://", "http://")) and shutil.which("xdg-open"):
                 subprocess.Popen(
                     ["xdg-open", open_url],
                     stdin=subprocess.DEVNULL,
@@ -1311,6 +1317,9 @@ def _build_audit_body(report: dict, compact: bool = False) -> list:
     out.append(kv("SAST", sast_summary))
     out.append(kv("SBOM", eco_summary))
     out.append(kv("CVEs", cve_summary))
+    copyleft = report.get("copyleft") or []
+    if copyleft:
+        out.append(kv("Copyleft", f"{YELLOW}{', '.join(copyleft[:6])}{RESET}" + (f" (+{len(copyleft) - 6} more)" if len(copyleft) > 6 else "")))
     out.append(kv("Scanners", ", ".join(report.get("scanners") or [])))
 
     # SAST Findings section
@@ -1433,6 +1442,98 @@ def render_audit(dev_dir: str, kind: str, item_id: str, meta_b64: str, auto_ai: 
         return False
 
     _run_pager(entries, open_url=open_url, extra_handler=on_key, extra_hint="a AI security triage", initial_tasks=initial_tasks)
+
+
+def run_trust_gate(proj_dir: str, label: str) -> bool:
+    """Silent on clean or previously trusted repos; prompts only on new/changed open-time traps.
+
+    Returns True to allow opening, False to abort.
+    """
+    traps, fp = scan_open_traps(proj_dir)
+    if not traps or is_trusted_fingerprint(proj_dir, fp):
+        return True
+
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    RED = "\033[31m"
+    YELLOW = "\033[33m"
+    CYAN = "\033[36m"
+    RESET = "\033[0m"
+
+    try:
+        tty_in = open("/dev/tty", "rb", buffering=0)
+        tty_out = open("/dev/tty", "w", encoding="utf-8", buffering=1)
+    except OSError:
+        # Non-interactive invocation: warn on stderr and refuse silently opening CRITICAL traps
+        sys.stderr.write(f"Security gate blocked {label}: {len(traps)} untrusted open-time trap(s) found.\n")
+        for f in traps[:6]:
+            sys.stderr.write(f"  [{f['severity']}] {f['rule']} @ {f['file']}:{f['line']} — {f['title']}\n")
+        sys.stderr.write("Run `dev --audit <repo>` to inspect or pass `--no-guard` to override.\n")
+        return False
+
+    dev_dir = os.path.dirname(proj_dir)
+    item_id = os.path.basename(proj_dir)
+    meta_b64 = base64.b64encode(json.dumps({"name": item_id, "full_name": label}, separators=(",", ":")).encode("utf-8")).decode("ascii")
+
+    def draw_prompt():
+        cols, _ = shutil.get_terminal_size((100, 30))
+        rule = f"  {DIM}{'─' * max(20, cols - 4)}{RESET}"
+        tty_out.write("\033[2J\033[H")
+        tty_out.write(f"\n  {BOLD}{RED}⚠  Pre-Launch Security Gate{RESET}  ·  {BOLD}{CYAN}{label}{RESET}\n")
+        tty_out.write(f"{rule}\n")
+        tty_out.write(
+            f"  Detected {BOLD}{len(traps)}{RESET} untrusted open/agent/install trap(s) before launching editor & agent:\n\n"
+        )
+        for f in traps[:10]:
+            loc = f"{f['file']}:{f['line']}"
+            tty_out.write(f"  {_sev_badge(f['severity'])}  {BOLD}{f['rule']}{RESET}  {DIM}{loc}{RESET}\n")
+            for w in wrap_ansi_line(f"            {f['title']}", max(40, cols - 2), subsequent_indent="            "):
+                tty_out.write(f"{w}\n")
+            if f.get("snippet"):
+                for w in wrap_ansi_line(f"            {DIM}{f['snippet']}{RESET}", max(40, cols - 2), subsequent_indent="            "):
+                    tty_out.write(f"{w}\n")
+        if len(traps) > 10:
+            tty_out.write(f"  {DIM}... and {len(traps) - 10} more{RESET}\n")
+        tty_out.write(f"\n{rule}\n")
+        tty_out.write(
+            f"  {BOLD}[S]{RESET} Full audit   "
+            f"{BOLD}[a]{RESET} AI triage   "
+            f"{BOLD}[t]{RESET} Trust & open (remember)   "
+            f"{BOLD}[o]{RESET} Open once   "
+            f"{BOLD}[q]{RESET} Abort\n\n"
+            f"  Choice: "
+        )
+        tty_out.flush()
+
+    fd = tty_in.fileno()
+    try:
+        while True:
+            draw_prompt()
+            old = termios.tcgetattr(fd)
+            try:
+                tty.setraw(fd)
+                ch = os.read(fd, 1)
+            finally:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old)
+            if not ch or ch in (b"q", b"Q", b"\x1b", b"\x03"):
+                tty_out.write("aborted.\n")
+                return False
+            if ch in (b"t", b"T"):
+                record_trusted_fingerprint(proj_dir, fp)
+                tty_out.write("trusted.\n")
+                return True
+            if ch in (b"o", b"O"):
+                tty_out.write("opening once.\n")
+                return True
+            if ch in (b"s", b"S"):
+                render_audit(dev_dir, "local", item_id, meta_b64, auto_ai=False)
+                continue
+            if ch in (b"a", b"A"):
+                render_audit(dev_dir, "local", item_id, meta_b64, auto_ai=True)
+                continue
+    finally:
+        tty_in.close()
+        tty_out.close()
 
 
 def show_origins_info():
