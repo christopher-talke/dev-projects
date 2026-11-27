@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import select
 import shutil
 import subprocess
@@ -12,6 +13,7 @@ import sys
 import termios
 import time
 import tty
+import unicodedata
 
 from .llm import detect_llm_backend, generate_catchup_brief, get_cached_summary, summarize_repo
 from .origins import (
@@ -403,6 +405,136 @@ def render_list(
             print(f"remote\t{full_name}\t{meta_b64}\t{row}\t")
 
 
+ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
+ANSI_ANY_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def _char_width(ch: str) -> int:
+    if not ch or ord(ch) < 32 or ord(ch) == 127:
+        return 0
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def visible_len(text: str) -> int:
+    return sum(_char_width(ch) for ch in ANSI_ANY_RE.sub("", text))
+
+
+def wrap_ansi_line(text: str, width: int, subsequent_indent: str = "  ") -> list[str]:
+    """Word-wrap a single line containing ANSI SGR codes to fit within `width` columns."""
+    width = max(20, width)
+    if not text:
+        return [""]
+
+    # Tokenize into (is_ansi, token_str)
+    tokens: list[tuple[bool, str]] = []
+    pos = 0
+    for m in ANSI_ANY_RE.finditer(text):
+        if m.start() > pos:
+            tokens.append((False, text[pos : m.start()]))
+        tokens.append((True, m.group(0)))
+        pos = m.end()
+    if pos < len(text):
+        tokens.append((False, text[pos:]))
+
+    # Expand plain text into individual characters paired with their active ANSI state
+    cells: list[tuple[str, str]] = []
+    active_sgr = ""
+    for is_ansi, tok in tokens:
+        if is_ansi:
+            if ANSI_SGR_RE.fullmatch(tok):
+                active_sgr = "" if tok in ("\x1b[0m", "\x1b[m") else (active_sgr + tok)
+            continue
+        for ch in tok:
+            if ch == "\t":
+                for _ in range(4):
+                    cells.append((" ", active_sgr))
+            else:
+                cells.append((ch, active_sgr))
+
+    if not cells:
+        return [""]
+
+    sub_indent = subsequent_indent if len(subsequent_indent) < width - 8 else "  "
+    sub_indent_w = sum(_char_width(c) for c in sub_indent)
+
+    def render_cells(slice_cells: list[tuple[str, str]], prefix: str = "") -> str:
+        out = [prefix]
+        cur = ""
+        for ch, sgr in slice_cells:
+            if sgr != cur:
+                if cur:
+                    out.append("\x1b[0m")
+                if sgr:
+                    out.append(sgr)
+                cur = sgr
+            out.append(ch)
+        if cur:
+            out.append("\x1b[0m")
+        return "".join(out)
+
+    result: list[str] = []
+    idx = 0
+    total = len(cells)
+    first_line = True
+
+    while idx < total:
+        max_w = width if first_line else max(8, width - sub_indent_w)
+        prefix = "" if first_line else sub_indent
+
+        # Skip leading spaces on wrapped continuation lines
+        if not first_line:
+            while idx < total and cells[idx][0] == " ":
+                idx += 1
+            if idx >= total:
+                break
+
+        w = 0
+        end = idx
+        last_space = -1
+        while end < total:
+            ch = cells[end][0]
+            cw = _char_width(ch)
+            if w + cw > max_w:
+                break
+            if ch == " ":
+                last_space = end
+            w += cw
+            end += 1
+
+        if end == total:
+            result.append(render_cells(cells[idx:end], prefix))
+            break
+
+        # Prefer breaking at the last space (only if it isn't leading whitespace)
+        if last_space > idx and any(c[0] != " " for c in cells[idx:last_space]):
+            chunk = cells[idx:last_space]
+            # Trim trailing spaces before break
+            while chunk and chunk[-1][0] == " ":
+                chunk.pop()
+            result.append(render_cells(chunk, prefix))
+            idx = last_space + 1
+        else:
+            if end == idx:
+                end = idx + 1
+            result.append(render_cells(cells[idx:end], prefix))
+            idx = end
+
+        first_line = False
+
+    return result or [""]
+
+
+def format_kv_row(label: str, value: str, key_width: int = 12, color: str = "\033[36m") -> tuple[str, str]:
+    """Build a vertically aligned key/value row with matching continuation indent."""
+    RESET = "\033[0m"
+    padded_key = f"{label}:".ljust(key_width + 1)
+    line = f"  {color}{padded_key}{RESET}  {value}"
+    indent = " " * (2 + key_width + 1 + 2)
+    return (line, indent)
+
+
 def render_preview(dev_dir: str, kind: str, item_id: str, meta_b64: str):
     BOLD = "\033[1m"
     DIM = "\033[2m"
@@ -412,6 +544,14 @@ def render_preview(dev_dir: str, kind: str, item_id: str, meta_b64: str):
     MAGENTA = "\033[35m"
     RESET = "\033[0m"
     meta = decode_meta(meta_b64)
+
+    cols = int(os.environ.get("FZF_PREVIEW_COLUMNS") or 0) or shutil.get_terminal_size((120, 35)).columns
+    max_w = max(40, cols - 1)
+
+    def emit_kv(label: str, value: str, key_w: int = 7):
+        line, indent = format_kv_row(label, value, key_width=key_w, color=CYAN)
+        for wrapped in wrap_ansi_line(line, max_w, subsequent_indent=indent):
+            print(wrapped)
 
     if kind == "local":
         proj_dir = os.path.join(dev_dir, item_id)
@@ -434,8 +574,8 @@ def render_preview(dev_dir: str, kind: str, item_id: str, meta_b64: str):
             try:
                 st = subprocess.run(["git", "-C", proj_dir, "status", "--porcelain"], capture_output=True, text=True, timeout=2)
                 if st.returncode == 0:
-                    lines = [l for l in st.stdout.splitlines() if l.strip()]
-                    status_summary = f"{GREEN}clean{RESET}" if not lines else f"{YELLOW}{len(lines)} modified{RESET}"
+                    st_lines = [l for l in st.stdout.splitlines() if l.strip()]
+                    status_summary = f"{GREEN}clean{RESET}" if not st_lines else f"{YELLOW}{len(st_lines)} modified{RESET}"
             except Exception:
                 pass
             try:
@@ -446,23 +586,17 @@ def render_preview(dev_dir: str, kind: str, item_id: str, meta_b64: str):
                 pass
 
         vis_color = GREEN if vis == "public" else (YELLOW if vis in ("private", "internal") else (DIM if vis == "archived" else CYAN))
-        parts = [f"{BOLD}{item_id}{RESET}", f"{DIM}{proj_dir}{RESET}"]
+        emit_kv("Repo", f"{BOLD}{item_id}{RESET}  {DIM}({proj_dir}){RESET}")
+        info_parts = [f"{vis_color}{vis}{RESET}", f"{MAGENTA}{lang}{RESET}", size_str]
         if branch:
-            parts.append(f"{CYAN}git:{RESET} {branch}")
-        if status_summary:
-            parts.append(status_summary)
-        print("  ·  ".join(parts))
-
-        info = [f"{vis_color}{vis}{RESET}", f"{MAGENTA}{lang}{RESET}", size_str]
+            info_parts.append(f"branch: {branch}" + (f" ({status_summary})" if status_summary else ""))
+        emit_kv("Info", "  ·  ".join(info_parts))
         if origin:
-            info.append(f"{DIM}{origin}{RESET}")
-        print("  ·  ".join(info))
-
+            emit_kv("Origin", f"{DIM}{origin}{RESET}")
         if latest_commit:
-            print(f"{DIM}latest:{RESET} {latest_commit}")
+            emit_kv("Latest", latest_commit)
         if desc:
-            print(desc)
-        print(f"{DIM}Enter: open  ·  i: details  ·  a: AI summary{RESET}")
+            emit_kv("About", desc)
 
     elif kind == "remote":
         full_name = meta.get("full_name") or item_id
@@ -489,30 +623,51 @@ def render_preview(dev_dir: str, kind: str, item_id: str, meta_b64: str):
         if os.path.exists(target):
             target = os.path.join(dev_dir, full_name.replace("/", "-"))
 
-        print(f"{BOLD}{full_name}{RESET}  ·  {CYAN}{olabel}{RESET}  ·  {DIM}{html_url}{RESET}")
-        print(
+        emit_kv("Repo", f"{BOLD}{full_name}{RESET}  ·  {CYAN}{olabel}{RESET}  {DIM}({html_url}){RESET}")
+        emit_kv(
+            "Info",
             f"{vis_color}{vis}{RESET}  ·  {MAGENTA}{lang}{RESET}  ·  {size_str}"
-            f"  ·  {CYAN}branch:{RESET} {branch}  ·  {DIM}pushed {pushed}{RESET}"
+            f"  ·  branch: {branch}  ·  {DIM}pushed {pushed}{RESET}",
         )
-        print(desc)
-        print(f"{YELLOW}Not cloned locally{RESET}  ·  {DIM}Enter: clone into {target} & open  ·  i: details  ·  a: AI summary{RESET}")
+        emit_kv("About", desc)
+        emit_kv("Clone", f"{YELLOW}Not cloned locally{RESET}  ·  {DIM}Enter → {target}{RESET}")
 
     else:
         olabel = meta.get("label") or "Remote origins"
         host = meta.get("host") or ""
         cnt = meta.get("count")
         title = f"{olabel} ({host})" if host else olabel
-        print(f"{BOLD}{title}{RESET}" + (f"  ·  {DIM}{cnt} uncloned repos{RESET}" if cnt is not None else ""))
-        print("Remote repositories not yet cloned in ~/Projects/Dev.")
-        print(f"{DIM}Press r / Ctrl-R to refresh  ·  / to search  ·  dev --origins for config{RESET}")
+        emit_kv("Origin", f"{BOLD}{title}{RESET}" + (f"  ·  {DIM}{cnt} uncloned repos{RESET}" if cnt is not None else ""))
+        emit_kv("Help", f"{DIM}Press r / Ctrl-R to refresh  ·  / to search  ·  dev --origins for config{RESET}")
 
 
-def _run_pager(lines: list[str], open_url: str = "", extra_handler=None, extra_hint: str = ""):
+def _expand_entries(entries: list, cols: int) -> list[str]:
+    DIM = "\033[2m"
+    RESET = "\033[0m"
+    max_w = max(24, cols - 2)
+    out: list[str] = []
+    for entry in entries:
+        if isinstance(entry, tuple):
+            text, sub_indent = entry
+            if text == "__RULE__":
+                out.append(f"  {DIM}{'─' * max(20, max_w - 2)}{RESET}")
+                continue
+            out.extend(wrap_ansi_line(text, max_w, subsequent_indent=sub_indent))
+        else:
+            if entry == "__RULE__":
+                out.append(f"  {DIM}{'─' * max(20, max_w - 2)}{RESET}")
+                continue
+            out.extend(wrap_ansi_line(str(entry), max_w, subsequent_indent="  "))
+    return out
+
+
+def _run_pager(entries: list, open_url: str = "", extra_handler=None, extra_hint: str = ""):
     try:
         tty_in = open("/dev/tty", "rb", buffering=0)
         tty_out = open("/dev/tty", "w", encoding="utf-8", buffering=1)
     except OSError:
-        for l in lines:
+        cols, _ = shutil.get_terminal_size((120, 35))
+        for l in _expand_entries(entries, cols):
             print(l)
         return
 
@@ -523,12 +678,13 @@ def _run_pager(lines: list[str], open_url: str = "", extra_handler=None, extra_h
     def render(status_msg: str = ""):
         nonlocal scroll
         cols, rows = shutil.get_terminal_size((120, 35))
+        wrapped = _expand_entries(entries, cols)
         body_rows = max(1, rows - 2)
-        max_scroll = max(0, len(lines) - body_rows)
+        max_scroll = max(0, len(wrapped) - body_rows)
         scroll = max(0, min(scroll, max_scroll))
 
         buf = ["\033[?1049h\033[?25l\033[H\033[2J"]
-        for idx, line in enumerate(lines[scroll : scroll + body_rows]):
+        for idx, line in enumerate(wrapped[scroll : scroll + body_rows]):
             buf.append(f"\033[{idx + 1};1H{line}\033[K")
         if status_msg:
             footer = f" {status_msg} "
@@ -559,7 +715,8 @@ def _run_pager(lines: list[str], open_url: str = "", extra_handler=None, extra_h
                     start_new_session=True,
                 )
                 continue
-            if extra_handler and extra_handler(ch, lines, render):
+            if extra_handler and extra_handler(ch, entries, render):
+                scroll = 0
                 render()
                 continue
             if ch == b"\x1b":
@@ -567,31 +724,33 @@ def _run_pager(lines: list[str], open_url: str = "", extra_handler=None, extra_h
                 if not r:
                     break
                 seq = os.read(fd, 8)
+                page_step = max(1, shutil.get_terminal_size((120, 35)).lines - 4)
                 if seq == b"[A":
                     scroll -= 1
                 elif seq == b"[B":
                     scroll += 1
                 elif seq == b"[5~":
-                    scroll -= max(1, shutil.get_terminal_size((120, 35)).lines - 4)
+                    scroll -= page_step
                 elif seq == b"[6~":
-                    scroll += max(1, shutil.get_terminal_size((120, 35)).lines - 4)
+                    scroll += page_step
                 elif seq in (b"[H", b"[1~"):
                     scroll = 0
                 elif seq in (b"[F", b"[4~"):
-                    scroll = len(lines)
+                    scroll = 10**9
                 render()
                 continue
+            page_step = max(1, shutil.get_terminal_size((120, 35)).lines - 4)
             if ch in (b"j", b" "):
-                scroll += 1 if ch == b"j" else max(1, shutil.get_terminal_size((120, 35)).lines - 4)
+                scroll += 1 if ch == b"j" else page_step
                 render()
             elif ch in (b"k", b"b"):
-                scroll -= 1 if ch == b"k" else max(1, shutil.get_terminal_size((120, 35)).lines - 4)
+                scroll -= 1 if ch == b"k" else page_step
                 render()
             elif ch == b"g":
                 scroll = 0
                 render()
             elif ch == b"G":
-                scroll = len(lines)
+                scroll = 10**9
                 render()
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
@@ -601,15 +760,41 @@ def _run_pager(lines: list[str], open_url: str = "", extra_handler=None, extra_h
         tty_out.close()
 
 
+def _format_ai_block(title: str, text: str, ok: bool, color: str) -> list:
+    BOLD = "\033[1m"
+    CYAN = "\033[36m"
+    RED = "\033[31m"
+    RESET = "\033[0m"
+    block: list = ["", f"  {BOLD}{color}{title}{RESET}", "__RULE__"]
+    if not ok:
+        block.append((f"  {RED}{text}{RESET}", "  "))
+        return block
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s:
+            block.append("")
+            continue
+        m = re.match(r"^([A-Za-z][A-Za-z0-9 _-]{1,14}):\s+(.*)$", s)
+        if m:
+            block.append(format_kv_row(m.group(1), m.group(2), key_width=12, color=CYAN))
+        else:
+            block.append((f"  {s}", "  "))
+    return block
+
+
 def render_detail(dev_dir: str, kind: str, item_id: str, meta_b64: str, auto_summarize: bool = False):
     BOLD = "\033[1m"
     DIM = "\033[2m"
     CYAN = "\033[36m"
     GREEN = "\033[32m"
     YELLOW = "\033[33m"
+    MAGENTA = "\033[35m"
     BLUE = "\033[94m"
-    RED = "\033[31m"
     RESET = "\033[0m"
+    KEY_W = 12
+
+    def kv(label: str, value: str) -> tuple[str, str]:
+        return format_kv_row(label, value, key_width=KEY_W, color=CYAN)
 
     def run_cmd(cmd, timeout=4):
         try:
@@ -619,9 +804,7 @@ def render_detail(dev_dir: str, kind: str, item_id: str, meta_b64: str, auto_sum
             return ""
 
     meta = decode_meta(meta_b64)
-    term_cols, _ = shutil.get_terminal_size((120, 35))
-    rule = f"{DIM}{'─' * max(40, term_cols - 2)}{RESET}"
-    lines: list[str] = []
+    entries: list = []
     open_url = meta.get("html_url") or ""
 
     if kind == "local":
@@ -635,14 +818,15 @@ def render_detail(dev_dir: str, kind: str, item_id: str, meta_b64: str, auto_sum
         full_name = meta.get("full_name") or item_id
         olabel = meta.get("origin_label") or ""
         summary_key = f"local:{full_name.lower()}"
+        vis_color = GREEN if vis == "public" else (YELLOW if vis in ("private", "internal") else (DIM if vis == "archived" else CYAN))
 
-        lines.append(f"{BOLD}{CYAN}  {full_name}{RESET}  {DIM}(local repository){RESET}")
-        lines.append(rule)
-        lines.append(f"  {CYAN}Path:{RESET}        {proj_dir}")
+        entries.append(f"  {BOLD}{CYAN}{full_name}{RESET}  {DIM}(local repository){RESET}")
+        entries.append("__RULE__")
+        entries.append(kv("Path", proj_dir))
         if origin:
-            lines.append(f"  {CYAN}Origin:{RESET}      {origin}" + (f"  {DIM}({olabel}){RESET}" if olabel else ""))
+            entries.append(kv("Origin", origin + (f"  {DIM}({olabel}){RESET}" if olabel else "")))
         if open_url:
-            lines.append(f"  {CYAN}Web URL:{RESET}     {open_url}")
+            entries.append(kv("Web URL", open_url))
         if branch:
             upstream = run_cmd(["git", "-C", proj_dir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], 2).strip()
             ab = ""
@@ -656,71 +840,67 @@ def render_detail(dev_dir: str, kind: str, item_id: str, meta_b64: str, auto_sum
                     if behind:
                         parts.append(f"{YELLOW}↓{behind}{RESET}")
                     ab = f"  {DIM}({upstream}" + (f" {' '.join(parts)}" if parts else ", up to date") + f"){RESET}"
-            lines.append(f"  {CYAN}Branch:{RESET}      {branch}{ab}")
-        lines.append(f"  {CYAN}Visibility:{RESET}  {vis}   {CYAN}Language:{RESET} {lang}   {CYAN}Size:{RESET} {size_str}")
-        if meta.get("stars") is not None or meta.get("license") or meta.get("topics"):
-            stats = []
-            if meta.get("stars") is not None:
-                stats.append(f"★ {meta.get('stars', 0)} stars")
-                stats.append(f"⑂ {meta.get('forks', 0)} forks")
-                stats.append(f"⊙ {meta.get('open_issues', 0)} issues")
-            if meta.get("license"):
-                stats.append(f"License: {meta['license']}")
-            if stats:
-                lines.append(f"  {CYAN}Remote:{RESET}      {'  ·  '.join(stats)}")
-            if meta.get("topics"):
-                lines.append(f"  {CYAN}Topics:{RESET}      {', '.join(meta['topics'])}")
+            entries.append(kv("Branch", f"{branch}{ab}"))
+        entries.append(kv("Visibility", f"{vis_color}{vis}{RESET}"))
+        entries.append(kv("Language", f"{MAGENTA}{lang}{RESET}" if lang != "—" else f"{DIM}—{RESET}"))
+        entries.append(kv("Size", size_str))
+        if meta.get("stars") is not None:
+            entries.append(
+                kv(
+                    "Stats",
+                    f"★ {meta.get('stars', 0)} stars  ·  ⑂ {meta.get('forks', 0)} forks  ·  ⊙ {meta.get('open_issues', 0)} issues",
+                )
+            )
+        if meta.get("license"):
+            entries.append(kv("License", str(meta["license"])))
+        if meta.get("topics"):
+            entries.append(kv("Topics", ", ".join(meta["topics"])))
         if desc:
-            lines.append("")
-            lines.append(f"  {desc}")
+            entries.append(kv("Description", desc))
 
         cached_ai = get_cached_summary(summary_key)
         if cached_ai:
-            lines.append("")
-            lines.append(f"  {BOLD}{CYAN}✦ AI Summary{RESET}")
-            lines.append(rule)
-            for sl in cached_ai.splitlines():
-                lines.append(f"  {sl}")
+            entries.extend(_format_ai_block("✦ AI Summary", cached_ai, True, CYAN))
 
         if os.path.exists(os.path.join(proj_dir, ".git")):
             st_out = run_cmd(["git", "-C", proj_dir, "status", "-sb"], 2).splitlines()
-            lines.append("")
-            lines.append(f"  {BOLD}Working Tree{RESET}")
-            lines.append(rule)
+            entries.append("")
+            entries.append(f"  {BOLD}Working Tree{RESET}")
+            entries.append("__RULE__")
             if len(st_out) <= 1:
-                lines.append(f"  {GREEN}Clean working tree{RESET}")
+                entries.append(f"  {GREEN}Clean working tree{RESET}")
             else:
                 for l in st_out[1:21]:
-                    lines.append(f"  {l}")
+                    entries.append((f"  {l}", "     "))
 
             log_out = run_cmd(
                 ["git", "-C", proj_dir, "log", "-n", "12", "--color=always", "--format=%C(yellow)%h%C(reset) %C(auto)%d%C(reset) %s %C(dim)(%cr, %an)%C(reset)"],
                 3,
             ).splitlines()
             if log_out:
-                lines.append("")
-                lines.append(f"  {BOLD}Recent Commits{RESET}")
-                lines.append(rule)
+                entries.append("")
+                entries.append(f"  {BOLD}Recent Commits{RESET}")
+                entries.append("__RULE__")
                 for l in log_out:
-                    lines.append(f"  {l}")
+                    entries.append((f"  {l}", "           "))
 
             br_out = run_cmd(["git", "-C", proj_dir, "branch", "-a", "--color=always"], 2).splitlines()
             if br_out:
-                lines.append("")
-                lines.append(f"  {BOLD}Branches{RESET}")
-                lines.append(rule)
+                entries.append("")
+                entries.append(f"  {BOLD}Branches{RESET}")
+                entries.append("__RULE__")
                 for l in br_out[:12]:
-                    lines.append(f"  {l}")
+                    entries.append((f"  {l}", "    "))
 
-        lines.append("")
-        lines.append(f"  {BOLD}Files{RESET}")
-        lines.append(rule)
+        entries.append("")
+        entries.append(f"  {BOLD}Files{RESET}")
+        entries.append("__RULE__")
         if shutil.which("eza"):
             ls_out = run_cmd(["eza", "-la", "--group-directories-first", "--color=always", proj_dir], 3).splitlines()
         else:
             ls_out = run_cmd(["ls", "-la", proj_dir], 3).splitlines()
         for l in ls_out[:30]:
-            lines.append(f"  {l}")
+            entries.append((f"  {l}", "    "))
 
     elif kind == "remote":
         full_name = meta.get("full_name") or item_id
@@ -730,6 +910,7 @@ def render_detail(dev_dir: str, kind: str, item_id: str, meta_b64: str, auto_sum
         clone_url = meta.get("clone_url") or ""
         vis = meta.get("visibility") or ("private" if meta.get("private") else "public")
         vis_str = vis + (" · archived" if meta.get("archived") and vis != "archived" else "") + (" · fork" if meta.get("fork") else "")
+        vis_color = DIM if meta.get("archived") else (YELLOW if vis in ("private", "internal") else GREEN)
         lang = meta.get("language") or "—"
         size_str = fmt_size(meta.get("size_kb"))
         branch = meta.get("default_branch") or "—"
@@ -739,98 +920,91 @@ def render_detail(dev_dir: str, kind: str, item_id: str, meta_b64: str, auto_sum
             target = os.path.join(dev_dir, full_name.replace("/", "-"))
         summary_key = f"{host.lower()}:{full_name.lower()}"
 
-        lines.append(f"{BOLD}{CYAN}  {full_name}{RESET}  {DIM}({olabel} · {host} — not cloned locally){RESET}")
-        lines.append(rule)
+        entries.append(f"  {BOLD}{CYAN}{full_name}{RESET}  {DIM}({olabel} · {host} — not cloned locally){RESET}")
+        entries.append("__RULE__")
         if open_url:
-            lines.append(f"  {CYAN}Web URL:{RESET}     {open_url}")
+            entries.append(kv("Web URL", open_url))
         if clone_url:
-            lines.append(f"  {CYAN}Clone URL:{RESET}   {clone_url}")
-        lines.append(f"  {CYAN}Clone Path:{RESET}  {target}")
-        lines.append(f"  {CYAN}Visibility:{RESET}  {vis_str}   {CYAN}Language:{RESET} {lang}   {CYAN}Size:{RESET} {size_str}")
-        lines.append(f"  {CYAN}Branch:{RESET}      {branch}   {CYAN}Stars:{RESET} {meta.get('stars', 0)}   {CYAN}Forks:{RESET} {meta.get('forks', 0)}   {CYAN}Issues:{RESET} {meta.get('open_issues', 0)}")
+            entries.append(kv("Clone URL", clone_url))
+        entries.append(kv("Clone Path", target))
+        entries.append(kv("Visibility", f"{vis_color}{vis_str}{RESET}"))
+        entries.append(kv("Language", f"{MAGENTA}{lang}{RESET}" if lang != "—" else f"{DIM}—{RESET}"))
+        entries.append(kv("Size", size_str))
+        entries.append(kv("Branch", branch))
+        entries.append(
+            kv(
+                "Stats",
+                f"★ {meta.get('stars', 0)} stars  ·  ⑂ {meta.get('forks', 0)} forks  ·  ⊙ {meta.get('open_issues', 0)} issues",
+            )
+        )
         if meta.get("license"):
-            lines.append(f"  {CYAN}License:{RESET}     {meta['license']}")
-        dates = []
+            entries.append(kv("License", str(meta["license"])))
         if meta.get("created_at"):
-            dates.append(f"Created {meta['created_at'][:10]}")
+            entries.append(kv("Created", meta["created_at"][:10]))
         if meta.get("pushed_at"):
-            dates.append(f"Last push {meta['pushed_at'].replace('T', ' ').rstrip('Z')[:19]}")
-        if dates:
-            lines.append(f"  {CYAN}Activity:{RESET}    {'  ·  '.join(dates)}")
+            entries.append(kv("Last Push", meta["pushed_at"].replace("T", " ").rstrip("Z")[:19] + " UTC"))
         if meta.get("topics"):
-            lines.append(f"  {CYAN}Topics:{RESET}      {', '.join(meta['topics'])}")
+            entries.append(kv("Topics", ", ".join(meta["topics"])))
         if desc:
-            lines.append("")
-            lines.append(f"  {desc}")
+            entries.append(kv("Description", desc))
 
         cached_ai = get_cached_summary(summary_key)
         if cached_ai:
-            lines.append("")
-            lines.append(f"  {BOLD}{CYAN}✦ AI Summary{RESET}")
-            lines.append(rule)
-            for sl in cached_ai.splitlines():
-                lines.append(f"  {sl}")
+            entries.extend(_format_ai_block("✦ AI Summary", cached_ai, True, CYAN))
 
         commits_data, contents_data, readme_text = fetch_remote_live_details(meta)
         if commits_data:
-            lines.append("")
-            lines.append(f"  {BOLD}Recent Commits ({branch}){RESET}")
-            lines.append(rule)
+            entries.append("")
+            entries.append(f"  {BOLD}Recent Commits ({branch}){RESET}")
+            entries.append("__RULE__")
             for sha, msg, cdate, author in commits_data:
-                lines.append(f"  {YELLOW}{sha}{RESET} {msg} {DIM}({cdate}, {author}){RESET}")
+                entries.append((f"  {YELLOW}{sha}{RESET}  {msg} {DIM}({cdate}, {author}){RESET}", "           "))
 
         if contents_data:
-            lines.append("")
-            lines.append(f"  {BOLD}Top-Level Contents{RESET}")
-            lines.append(rule)
+            entries.append("")
+            entries.append(f"  {BOLD}Top-Level Contents{RESET}")
+            entries.append("__RULE__")
             dirs = sorted((e for e in contents_data if e[0] == "dir"), key=lambda e: e[1].lower())
             files = sorted((e for e in contents_data if e[0] != "dir"), key=lambda e: e[1].lower())
-            for etype, ename, sz in dirs + files[:25]:
+            all_items = dirs + files[:25]
+            name_col = min(48, max((len(e[1]) + (1 if e[0] == "dir" else 0) for e in all_items), default=20) + 2)
+            for etype, ename, sz in all_items:
                 if etype == "dir":
-                    lines.append(f"  {BLUE}{ename}/{RESET}")
+                    entries.append(f"  {BLUE}{(ename + '/').ljust(name_col)}{RESET}  {DIM}{'dir':>10}{RESET}")
                 else:
-                    sz_s = (f"{sz} B" if sz < 1024 else f"{sz / 1024:.1f} KB") if sz else ""
-                    lines.append(f"  {ename:<40} {DIM}{sz_s:>10}{RESET}")
+                    sz_s = (f"{sz} B" if sz < 1024 else f"{sz / 1024:.1f} KB") if sz else "—"
+                    entries.append(f"  {ename.ljust(name_col)}  {DIM}{sz_s:>10}{RESET}")
 
         if readme_text.strip():
-            lines.append("")
-            lines.append(f"  {BOLD}README{RESET}")
-            lines.append(rule)
+            entries.append("")
+            entries.append(f"  {BOLD}README{RESET}")
+            entries.append("__RULE__")
             for rl in readme_text.splitlines()[:40]:
-                lines.append(f"  {rl}")
+                entries.append((f"  {rl}", "  "))
             if len(readme_text.splitlines()) > 40:
-                lines.append(f"  {DIM}... (truncated){RESET}")
+                entries.append(f"  {DIM}... (truncated){RESET}")
     else:
         return
 
     if auto_summarize:
         ok, text = summarize_repo(dev_dir, kind, item_id, meta, force=False)
-        insert_block = ["", f"  {BOLD}{CYAN}✦ AI Summary{RESET}", rule]
-        if ok:
-            insert_block.extend(f"  {sl}" for sl in text.splitlines())
-        else:
-            insert_block.append(f"  {RED}{text}{RESET}")
-        lines[2:2] = insert_block
+        entries[2:2] = _format_ai_block("✦ AI Summary", text, ok, CYAN)
 
-    def on_key(ch: bytes, buf_lines: list[str], render_fn) -> bool:
+    def on_key(ch: bytes, buf_entries: list, render_fn) -> bool:
         if ch in (b"a", b"A"):
             render_fn("Generating AI summary...")
             ok, text = summarize_repo(dev_dir, kind, item_id, meta, force=(ch == b"A"))
-            block = ["", f"  {BOLD}{CYAN}✦ AI Summary{RESET}", rule]
-            block.extend((f"  {sl}" for sl in text.splitlines()) if ok else [f"  {RED}{text}{RESET}"])
-            buf_lines[2:2] = block
+            buf_entries[2:2] = _format_ai_block("✦ AI Summary", text, ok, CYAN)
             return True
         if ch in (b"b", b"B") and kind == "local":
             render_fn("Generating catch-up brief...")
             ok, text = generate_catchup_brief(dev_dir, item_id)
-            block = ["", f"  {BOLD}{GREEN}✦ Where You Left Off{RESET}", rule]
-            block.extend((f"  {sl}" for sl in text.splitlines()) if ok else [f"  {RED}{text}{RESET}"])
-            buf_lines[2:2] = block
+            buf_entries[2:2] = _format_ai_block("✦ Where You Left Off", text, ok, GREEN)
             return True
         return False
 
     hint = "a AI summary  ·  b catch-up brief" if kind == "local" else "a AI summary"
-    _run_pager(lines, open_url=open_url, extra_handler=on_key, extra_hint=hint)
+    _run_pager(entries, open_url=open_url, extra_handler=on_key, extra_hint=hint)
 
 
 def show_origins_info():

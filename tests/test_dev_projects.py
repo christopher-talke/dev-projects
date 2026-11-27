@@ -230,5 +230,38 @@ class TestLLMHelpers(unittest.TestCase):
                     self.assertEqual(res[0]["id"], "bar")
 
 
+class TestWrappingAndAlignment(unittest.TestCase):
+    def test_wrap_ansi_preserves_width_and_indent(self):
+        line, indent = ui.format_kv_row(
+            "Description",
+            "Open-source property management software for rental units, tenants, leases, and maintenance work orders.",
+            key_width=12,
+        )
+        wrapped = ui.wrap_ansi_line(line, width=60, subsequent_indent=indent)
+        self.assertGreater(len(wrapped), 1)
+        for wline in wrapped:
+            self.assertLessEqual(ui.visible_len(wline), 60)
+        # All continuation lines must start at the exact value column
+        for cont in wrapped[1:]:
+            plain = ui.ANSI_ANY_RE.sub("", cont)
+            self.assertTrue(plain.startswith(indent), f"Expected indent {len(indent)}, got: {plain!r}")
+
+    def test_kv_rows_align_vertically(self):
+        rows = [
+            ui.format_kv_row("Path", "/tmp/a", key_width=12)[0],
+            ui.format_kv_row("Visibility", "private", key_width=12)[0],
+            ui.format_kv_row("Language", "TypeScript", key_width=12)[0],
+            ui.format_kv_row("Size", "12.0 MB", key_width=12)[0],
+        ]
+        val_starts = []
+        for r in rows:
+            plain = ui.ANSI_ANY_RE.sub("", r)
+            # Find index where value starts (after colon + padding)
+            colon = plain.index(":")
+            after = plain[colon + 1 :]
+            val_starts.append(colon + 1 + (len(after) - len(after.lstrip(" "))))
+        self.assertEqual(len(set(val_starts)), 1, f"Misaligned value columns: {val_starts}")
+
+
 if __name__ == "__main__":
     unittest.main()

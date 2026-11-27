@@ -514,7 +514,7 @@ else
     --prompt="search ❯ "
     --footer="$browse_footer"
     --preview="$self_q --_preview {1} {2} {3}"
-    --preview-window="down:5:wrap:border-top"
+    --preview-window="down:7:wrap:border-top"
     --bind="j:down"
     --bind="k:up"
     --bind="g:first"
