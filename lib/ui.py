@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import termios
+import threading
 import time
 import tty
 import unicodedata
@@ -641,31 +642,140 @@ def render_preview(dev_dir: str, kind: str, item_id: str, meta_b64: str):
         emit_kv("Help", f"{DIM}Press r / Ctrl-R to refresh  ·  / to search  ·  dev --origins for config{RESET}")
 
 
-def _expand_entries(entries: list, cols: int) -> list[str]:
+SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+
+def _expand_entries(entries: list, cols: int, spinner_frame: str = "⠋") -> list[str]:
+    BOLD = "\033[1m"
     DIM = "\033[2m"
+    CYAN = "\033[36m"
     RESET = "\033[0m"
     max_w = max(24, cols - 2)
+    rule_str = f"  {DIM}{'─' * max(20, max_w - 2)}{RESET}"
     out: list[str] = []
     for entry in entries:
         if isinstance(entry, tuple):
+            tag = entry[0]
+            if tag in ("__SECTION_START__", "__SECTION_END__"):
+                continue
+            if tag == "__SPINNER__":
+                _, _task_tag, title, label, color = entry
+                if title:
+                    out.append("")
+                    out.append(f"  {BOLD}{color}{title}{RESET}")
+                    out.append(rule_str)
+                out.extend(
+                    wrap_ansi_line(
+                        f"  {color or CYAN}{spinner_frame}{RESET}  {DIM}{label}{RESET}",
+                        max_w,
+                        subsequent_indent="     ",
+                    )
+                )
+                continue
             text, sub_indent = entry
             if text == "__RULE__":
-                out.append(f"  {DIM}{'─' * max(20, max_w - 2)}{RESET}")
+                out.append(rule_str)
                 continue
             out.extend(wrap_ansi_line(text, max_w, subsequent_indent=sub_indent))
         else:
             if entry == "__RULE__":
-                out.append(f"  {DIM}{'─' * max(20, max_w - 2)}{RESET}")
+                out.append(rule_str)
                 continue
             out.extend(wrap_ansi_line(str(entry), max_w, subsequent_indent="  "))
     return out
 
 
-def _run_pager(entries: list, open_url: str = "", extra_handler=None, extra_hint: str = ""):
+def _remove_tagged_section(entries: list, tag: str) -> int | None:
+    """Remove any existing section or spinner for `tag`; return its start index if found."""
+    start_idx = None
+    end_idx = None
+    for idx, item in enumerate(entries):
+        if isinstance(item, tuple):
+            if item[0] == "__SPINNER__" and item[1] == tag:
+                del entries[idx]
+                return idx
+            if item[0] == "__SECTION_START__" and item[1] == tag:
+                start_idx = idx
+            elif item[0] == "__SECTION_END__" and item[1] == tag and start_idx is not None:
+                end_idx = idx
+                break
+    if start_idx is not None and end_idx is not None:
+        del entries[start_idx : end_idx + 1]
+        return start_idx
+    return None
+
+
+def _wrap_tagged_section(tag: str, block: list) -> list:
+    if not block:
+        return []
+    return [("__SECTION_START__", tag), *block, ("__SECTION_END__", tag)]
+
+
+def _run_pager(entries: list, open_url: str = "", extra_handler=None, extra_hint: str = "", initial_tasks: list | None = None):
+    tasks: list[dict] = []
+
+    def start_task(tag: str, label: str, worker_fn, title: str = "", color: str = "\033[36m", position: str = "top"):
+        # Avoid duplicate concurrent task with the same tag
+        if any(t["tag"] == tag and not t["done"].is_set() for t in tasks):
+            return
+        prev_idx = _remove_tagged_section(entries, tag)
+        spinner_marker = ("__SPINNER__", tag, title, label, color)
+        if prev_idx is not None:
+            entries.insert(prev_idx, spinner_marker)
+        elif position == "top":
+            insert_at = min(2, len(entries))
+            entries.insert(insert_at, spinner_marker)
+        else:
+            entries.append(spinner_marker)
+
+        done_ev = threading.Event()
+        task = {
+            "tag": tag,
+            "label": label,
+            "done": done_ev,
+            "result": [],
+        }
+
+        def runner():
+            try:
+                task["result"] = worker_fn() or []
+            except Exception as exc:
+                task["result"] = [f"  \033[31mError: {exc}\033[0m"]
+            finally:
+                done_ev.set()
+
+        th = threading.Thread(target=runner, daemon=True)
+        tasks.append(task)
+        th.start()
+
+    def harvest_done_tasks() -> bool:
+        changed = False
+        remaining = []
+        for task in tasks:
+            if task["done"].is_set():
+                changed = True
+                idx = _remove_tagged_section(entries, task["tag"])
+                block = _wrap_tagged_section(task["tag"], task["result"])
+                if block:
+                    if idx is not None:
+                        entries[idx:idx] = block
+                    else:
+                        entries.extend(block)
+            else:
+                remaining.append(task)
+        tasks[:] = remaining
+        return changed
+
+    # Non-TTY fallback: run any initial tasks synchronously and print wrapped output
     try:
         tty_in = open("/dev/tty", "rb", buffering=0)
         tty_out = open("/dev/tty", "w", encoding="utf-8", buffering=1)
     except OSError:
+        for spec in initial_tasks or []:
+            start_task(**spec)
+        for task in list(tasks):
+            task["done"].wait(timeout=40)
+        harvest_done_tasks()
         cols, _ = shutil.get_terminal_size((120, 35))
         for l in _expand_entries(entries, cols):
             print(l)
@@ -674,11 +784,13 @@ def _run_pager(entries: list, open_url: str = "", extra_handler=None, extra_hint
     fd = tty_in.fileno()
     old_settings = termios.tcgetattr(fd)
     scroll = 0
+    spin_i = 0
 
-    def render(status_msg: str = ""):
+    def render():
         nonlocal scroll
         cols, rows = shutil.get_terminal_size((120, 35))
-        wrapped = _expand_entries(entries, cols)
+        frame = SPINNER_FRAMES[spin_i % len(SPINNER_FRAMES)]
+        wrapped = _expand_entries(entries, cols, spinner_frame=frame)
         body_rows = max(1, rows - 2)
         max_scroll = max(0, len(wrapped) - body_rows)
         scroll = max(0, min(scroll, max_scroll))
@@ -686,8 +798,10 @@ def _run_pager(entries: list, open_url: str = "", extra_handler=None, extra_hint
         buf = ["\033[?1049h\033[?25l\033[H\033[2J"]
         for idx, line in enumerate(wrapped[scroll : scroll + body_rows]):
             buf.append(f"\033[{idx + 1};1H{line}\033[K")
-        if status_msg:
-            footer = f" {status_msg} "
+
+        if tasks:
+            active_label = tasks[0]["label"]
+            footer = f" {frame} {active_label}  ·  ↑↓/jk scroll  ·  q / Esc cancel "
         else:
             pct = 100 if max_scroll == 0 else int((scroll / max_scroll) * 100)
             open_hint = "  ·  o open URL" if open_url else ""
@@ -699,8 +813,19 @@ def _run_pager(entries: list, open_url: str = "", extra_handler=None, extra_hint
 
     try:
         tty.setraw(fd)
+        for spec in initial_tasks or []:
+            start_task(**spec)
         render()
         while True:
+            timeout = 0.08 if tasks else 0.5
+            r, _, _ = select.select([fd], [], [], timeout)
+            harvested = harvest_done_tasks()
+            if not r:
+                if tasks or harvested:
+                    spin_i += 1
+                    render()
+                continue
+
             ch = os.read(fd, 1)
             if not ch:
                 break
@@ -715,13 +840,13 @@ def _run_pager(entries: list, open_url: str = "", extra_handler=None, extra_hint
                     start_new_session=True,
                 )
                 continue
-            if extra_handler and extra_handler(ch, entries, render):
+            if extra_handler and extra_handler(ch, start_task):
                 scroll = 0
                 render()
                 continue
             if ch == b"\x1b":
-                r, _, _ = select.select([fd], [], [], 0.03)
-                if not r:
+                r2, _, _ = select.select([fd], [], [], 0.03)
+                if not r2:
                     break
                 seq = os.read(fd, 8)
                 page_step = max(1, shutil.get_terminal_size((120, 35)).lines - 4)
@@ -751,6 +876,8 @@ def _run_pager(entries: list, open_url: str = "", extra_handler=None, extra_hint
                 render()
             elif ch == b"G":
                 scroll = 10**9
+                render()
+            elif harvested:
                 render()
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
@@ -843,7 +970,13 @@ def render_detail(dev_dir: str, kind: str, item_id: str, meta_b64: str, auto_sum
 
     meta = decode_meta(meta_b64)
     entries: list = []
+    initial_tasks: list[dict] = []
     open_url = meta.get("html_url") or ""
+    llm_info = detect_llm_backend()
+    llm_desc = llm_info.get("provider", "LLM")
+    if llm_info.get("model"):
+        llm_desc = f"{llm_desc} ({llm_info['model']})"
+    has_cached_ai = False
 
     if kind == "local":
         proj_dir = os.path.join(dev_dir, item_id)
@@ -898,7 +1031,8 @@ def render_detail(dev_dir: str, kind: str, item_id: str, meta_b64: str, auto_sum
 
         cached_ai = get_cached_summary(summary_key)
         if cached_ai:
-            entries.extend(_format_ai_block("✦ AI Summary", cached_ai, True, CYAN))
+            has_cached_ai = True
+            entries.extend(_wrap_tagged_section("ai_summary", _format_ai_block("✦ AI Summary", cached_ai, True, CYAN)))
 
         if os.path.exists(os.path.join(proj_dir, ".git")):
             st_out = run_cmd(["git", "-C", proj_dir, "status", "-sb"], 2).splitlines()
@@ -988,61 +1122,108 @@ def render_detail(dev_dir: str, kind: str, item_id: str, meta_b64: str, auto_sum
 
         cached_ai = get_cached_summary(summary_key)
         if cached_ai:
-            entries.extend(_format_ai_block("✦ AI Summary", cached_ai, True, CYAN))
+            has_cached_ai = True
+            entries.extend(_wrap_tagged_section("ai_summary", _format_ai_block("✦ AI Summary", cached_ai, True, CYAN)))
 
-        commits_data, contents_data, readme_text = fetch_remote_live_details(meta)
-        if commits_data:
-            entries.append("")
-            entries.append(f"  {BOLD}Recent Commits ({branch}){RESET}")
-            entries.append("__RULE__")
-            for sha, msg, cdate, author in commits_data:
-                entries.append((f"  {YELLOW}{sha}{RESET}  {msg} {DIM}({cdate}, {author}){RESET}", "           "))
+        def load_remote_live() -> list:
+            out_block: list = []
+            commits_data, contents_data, readme_text = fetch_remote_live_details(meta)
+            if commits_data:
+                out_block.append("")
+                out_block.append(f"  {BOLD}Recent Commits ({branch}){RESET}")
+                out_block.append("__RULE__")
+                for sha, msg, cdate, author in commits_data:
+                    out_block.append((f"  {YELLOW}{sha}{RESET}  {msg} {DIM}({cdate}, {author}){RESET}", "           "))
 
-        if contents_data:
-            entries.append("")
-            entries.append(f"  {BOLD}Top-Level Contents{RESET}")
-            entries.append("__RULE__")
-            dirs = sorted((e for e in contents_data if e[0] == "dir"), key=lambda e: e[1].lower())
-            files = sorted((e for e in contents_data if e[0] != "dir"), key=lambda e: e[1].lower())
-            all_items = dirs + files[:25]
-            name_col = min(48, max((len(e[1]) + (1 if e[0] == "dir" else 0) for e in all_items), default=20) + 2)
-            for etype, ename, sz in all_items:
-                if etype == "dir":
-                    entries.append(f"  {BLUE}{(ename + '/').ljust(name_col)}{RESET}  {DIM}{'dir':>10}{RESET}")
-                else:
-                    sz_s = (f"{sz} B" if sz < 1024 else f"{sz / 1024:.1f} KB") if sz else "—"
-                    entries.append(f"  {ename.ljust(name_col)}  {DIM}{sz_s:>10}{RESET}")
+            if contents_data:
+                out_block.append("")
+                out_block.append(f"  {BOLD}Top-Level Contents{RESET}")
+                out_block.append("__RULE__")
+                dirs = sorted((e for e in contents_data if e[0] == "dir"), key=lambda e: e[1].lower())
+                files = sorted((e for e in contents_data if e[0] != "dir"), key=lambda e: e[1].lower())
+                all_items = dirs + files[:25]
+                name_col = min(48, max((len(e[1]) + (1 if e[0] == "dir" else 0) for e in all_items), default=20) + 2)
+                for etype, ename, sz in all_items:
+                    if etype == "dir":
+                        out_block.append(f"  {BLUE}{(ename + '/').ljust(name_col)}{RESET}  {DIM}{'dir':>10}{RESET}")
+                    else:
+                        sz_s = (f"{sz} B" if sz < 1024 else f"{sz / 1024:.1f} KB") if sz else "—"
+                        out_block.append(f"  {ename.ljust(name_col)}  {DIM}{sz_s:>10}{RESET}")
 
-        if readme_text.strip():
-            entries.append("")
-            entries.append(f"  {BOLD}README{RESET}")
-            entries.append("__RULE__")
-            for rl in readme_text.splitlines()[:40]:
-                entries.append((f"  {rl}", "  "))
-            if len(readme_text.splitlines()) > 40:
-                entries.append(f"  {DIM}... (truncated){RESET}")
+            if readme_text.strip():
+                out_block.append("")
+                out_block.append(f"  {BOLD}README{RESET}")
+                out_block.append("__RULE__")
+                for rl in readme_text.splitlines()[:40]:
+                    out_block.append((f"  {rl}", "  "))
+                if len(readme_text.splitlines()) > 40:
+                    out_block.append(f"  {DIM}... (truncated){RESET}")
+            return out_block
+
+        initial_tasks.append(
+            {
+                "tag": "remote_live",
+                "label": f"Fetching commits, files & README from {olabel}...",
+                "worker_fn": load_remote_live,
+                "title": "",
+                "color": CYAN,
+                "position": "bottom",
+            }
+        )
     else:
         return
 
-    if auto_summarize:
-        ok, text = summarize_repo(dev_dir, kind, item_id, meta, force=False)
-        entries[2:2] = _format_ai_block("✦ AI Summary", text, ok, CYAN)
+    def make_summary_worker(force: bool):
+        def _worker():
+            ok, text = summarize_repo(dev_dir, kind, item_id, meta, force=force)
+            return _format_ai_block("✦ AI Summary", text, ok, CYAN)
+        return _worker
 
-    def on_key(ch: bytes, buf_entries: list, render_fn) -> bool:
+    def make_brief_worker():
+        def _worker():
+            ok, text = generate_catchup_brief(dev_dir, item_id)
+            return _format_ai_block("✦ Where You Left Off", text, ok, GREEN)
+        return _worker
+
+    if auto_summarize and not has_cached_ai:
+        initial_tasks.insert(
+            0,
+            {
+                "tag": "ai_summary",
+                "label": f"Generating AI summary via {llm_desc}...",
+                "worker_fn": make_summary_worker(force=False),
+                "title": "✦ AI Summary",
+                "color": CYAN,
+                "position": "top",
+            },
+        )
+
+    def on_key(ch: bytes, start_task_fn) -> bool:
         if ch in (b"a", b"A"):
-            render_fn("Generating AI summary...")
-            ok, text = summarize_repo(dev_dir, kind, item_id, meta, force=(ch == b"A"))
-            buf_entries[2:2] = _format_ai_block("✦ AI Summary", text, ok, CYAN)
+            force = ch == b"A"
+            start_task_fn(
+                tag="ai_summary",
+                label=f"{'Regenerating' if force else 'Generating'} AI summary via {llm_desc}...",
+                worker_fn=make_summary_worker(force=force),
+                title="✦ AI Summary",
+                color=CYAN,
+                position="top",
+            )
             return True
         if ch in (b"b", b"B") and kind == "local":
-            render_fn("Generating catch-up brief...")
-            ok, text = generate_catchup_brief(dev_dir, item_id)
-            buf_entries[2:2] = _format_ai_block("✦ Where You Left Off", text, ok, GREEN)
+            start_task_fn(
+                tag="catchup_brief",
+                label=f"Generating catch-up brief via {llm_desc}...",
+                worker_fn=make_brief_worker(),
+                title="✦ Where You Left Off",
+                color=GREEN,
+                position="top",
+            )
             return True
         return False
 
     hint = "a AI summary  ·  b catch-up brief" if kind == "local" else "a AI summary"
-    _run_pager(entries, open_url=open_url, extra_handler=on_key, extra_hint=hint)
+    _run_pager(entries, open_url=open_url, extra_handler=on_key, extra_hint=hint, initial_tasks=initial_tasks)
 
 
 def show_origins_info():

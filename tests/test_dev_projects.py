@@ -282,5 +282,27 @@ class TestWrappingAndAlignment(unittest.TestCase):
         self.assertIn("·  Extra bullet point with inline code", rendered)
 
 
+    def test_spinner_and_tagged_section_replacement(self):
+        entries = [
+            "  Header",
+            "__RULE__",
+            ("__SPINNER__", "ai_summary", "✦ AI Summary", "Generating AI summary via claude (haiku)...", "\033[36m"),
+            "  Body",
+        ]
+        expanded = ui._expand_entries(entries, cols=80, spinner_frame="⠙")
+        plain = "\n".join(ui.ANSI_ANY_RE.sub("", l) for l in expanded)
+        self.assertIn("✦ AI Summary", plain)
+        self.assertIn("⠙  Generating AI summary via claude (haiku)...", plain)
+
+        idx = ui._remove_tagged_section(entries, "ai_summary")
+        self.assertEqual(idx, 2)
+        block = ui._wrap_tagged_section("ai_summary", ui._format_ai_block("✦ AI Summary", "Purpose: Demo", True, "\033[36m"))
+        entries[idx:idx] = block
+        # Replacing again removes old block cleanly without duplicating
+        idx2 = ui._remove_tagged_section(entries, "ai_summary")
+        self.assertEqual(idx2, 2)
+        self.assertEqual(entries, ["  Header", "__RULE__", "  Body"])
+
+
 if __name__ == "__main__":
     unittest.main()
