@@ -1,0 +1,234 @@
+"""Unit tests for dev-projects (origins, table renderer, deduplication, and LLM layer)."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from lib import llm, origins, ui
+
+
+class TestUrlNormalization(unittest.TestCase):
+    def test_standard_hosts(self):
+        self.assertEqual(origins.normalize_git_url("https://github.com/Owner/Repo.git"), ("github.com", "owner/repo"))
+        self.assertEqual(origins.normalize_git_url("git@github.com:Owner/Repo.git"), ("github.com", "owner/repo"))
+        self.assertEqual(origins.normalize_git_url("git@gitlab.com:group/sub/project.git"), ("gitlab.com", "group/sub/project"))
+        self.assertEqual(origins.normalize_git_url("git@bitbucket.org:team/service.git"), ("bitbucket.org", "team/service"))
+        self.assertEqual(origins.normalize_git_url("ssh://git@git.homelab.local:2222/ekky/infra.git"), ("git.homelab.local", "ekky/infra"))
+        self.assertEqual(origins.normalize_git_url("https://dev.azure.com/myorg/MyProj/_git/MyRepo"), ("dev.azure.com", "myproj/myrepo"))
+        self.assertEqual(origins.normalize_git_url("https://git.sr.ht/~ekky/notes"), ("git.sr.ht", "~ekky/notes"))
+
+
+class TestSizeAndTimeFormatting(unittest.TestCase):
+    def test_fmt_size(self):
+        self.assertEqual(origins.fmt_size(None), "—")
+        self.assertEqual(origins.fmt_size(411), "411 KB")
+        self.assertEqual(origins.fmt_size(12096), "11.8 MB")
+        self.assertEqual(origins.fmt_size(375179), "366 MB")
+        self.assertEqual(origins.fmt_size(2 * 1024 * 1024), "2.0 GB")
+
+
+class TestConfigParsers(unittest.TestCase):
+    def test_parse_glab_and_tea_configs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            glab_dir = os.path.join(tmp, "glab-cli")
+            os.makedirs(glab_dir)
+            with open(os.path.join(glab_dir, "config.yml"), "w", encoding="utf-8") as fh:
+                fh.write(
+                    "hosts:\n"
+                    "  gitlab.com:\n"
+                    "    token: glpat-test123\n"
+                    "    git_protocol: ssh\n"
+                    "    api_protocol: https\n"
+                )
+            tea_dir = os.path.join(tmp, "tea")
+            os.makedirs(tea_dir)
+            with open(os.path.join(tea_dir, "config.yml"), "w", encoding="utf-8") as fh:
+                fh.write(
+                    "logins:\n"
+                    "  - name: codeberg\n"
+                    "    url: https://codeberg.org\n"
+                    "    token: cb-tok\n"
+                    "  - name: homelab\n"
+                    "    url: https://git.homelab.local\n"
+                    "    token: gt-tok\n"
+                )
+
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}, clear=False):
+                gl = origins.parse_glab_hosts()
+                self.assertEqual(len(gl), 1)
+                self.assertEqual(gl[0]["host"], "gitlab.com")
+                self.assertEqual(gl[0]["protocol"], "ssh")
+
+                tea = origins.parse_tea_logins()
+                self.assertEqual(len(tea), 2)
+                self.assertEqual(tea[0]["provider"], "codeberg")
+                self.assertEqual(tea[1]["provider"], "gitea")
+                self.assertEqual(tea[1]["host"], "git.homelab.local")
+
+
+class TestProviderFetchers(unittest.TestCase):
+    def test_fetch_gitlab_and_bitbucket_and_gitea_and_azure(self):
+        gl_payload = [
+            {
+                "id": 42,
+                "path_with_namespace": "acme/platform/api",
+                "path": "api",
+                "http_url_to_repo": "https://gitlab.com/acme/platform/api.git",
+                "web_url": "https://gitlab.com/acme/platform/api",
+                "visibility": "internal",
+                "archived": False,
+                "default_branch": "main",
+                "description": "Core API",
+                "last_activity_at": "2026-11-26T10:00:00Z",
+                "statistics": {"repository_size": 2048 * 1024},
+            }
+        ]
+        with mock.patch.object(origins, "http_json", return_value=(gl_payload, {"x-next-page": ""})):
+            ok, repos = origins.fetch_gitlab(
+                {"id": "gitlab:gitlab.com", "provider": "gitlab", "host": "gitlab.com", "label": "GitLab", "_token": "t"}
+            )
+            self.assertTrue(ok)
+            self.assertEqual(len(repos), 1)
+            self.assertEqual(repos[0]["full_name"], "acme/platform/api")
+            self.assertEqual(repos[0]["visibility"], "internal")
+            self.assertEqual(repos[0]["size_kb"], 2048)
+
+        bb_payload = {
+            "values": [
+                {
+                    "full_name": "ws/billing",
+                    "slug": "billing",
+                    "is_private": True,
+                    "size": 1024 * 500,
+                    "language": "python",
+                    "description": "Billing service",
+                    "updated_on": "2026-11-20T00:00:00+00:00",
+                    "mainbranch": {"name": "main"},
+                    "links": {
+                        "html": {"href": "https://bitbucket.org/ws/billing"},
+                        "clone": [{"name": "https", "href": "https://bitbucket.org/ws/billing.git"}],
+                    },
+                }
+            ]
+        }
+        with mock.patch.object(origins, "http_json", return_value=(bb_payload, {})):
+            ok, repos = origins.fetch_bitbucket(
+                {"id": "bitbucket:bitbucket.org", "provider": "bitbucket", "host": "bitbucket.org", "label": "Bitbucket", "username": "u", "_token": "p"}
+            )
+            self.assertTrue(ok)
+            self.assertEqual(repos[0]["size_kb"], 500)
+            self.assertEqual(repos[0]["language"], "python")
+
+        gt_payload = [
+            {
+                "full_name": "ekky/homelab",
+                "name": "homelab",
+                "private": True,
+                "archived": False,
+                "size": 900,
+                "language": "Nix",
+                "default_branch": "main",
+                "clone_url": "https://git.homelab.local/ekky/homelab.git",
+                "html_url": "https://git.homelab.local/ekky/homelab",
+                "updated_at": "2026-11-25T12:00:00Z",
+            }
+        ]
+        with mock.patch.object(origins, "http_json", return_value=(gt_payload, {})):
+            ok, repos = origins.fetch_gitea(
+                {"id": "gitea:git.homelab.local", "provider": "gitea", "host": "git.homelab.local", "label": "Gitea", "_token": "t"}
+            )
+            self.assertTrue(ok)
+            self.assertEqual(repos[0]["size_kb"], 900)
+            self.assertEqual(repos[0]["language"], "Nix")
+
+
+class TestTableAndDeduplication(unittest.TestCase):
+    def test_dedup_and_origin_filter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dev_dir = os.path.join(tmp, "Dev")
+            proj_dir = os.path.join(dev_dir, "alpha")
+            os.makedirs(os.path.join(proj_dir, ".git"))
+            with open(os.path.join(proj_dir, ".git", "config"), "w", encoding="utf-8") as fh:
+                fh.write('[remote "origin"]\n\turl = https://github.com/user/alpha.git\n')
+
+            cache_file = os.path.join(tmp, "cache.json")
+            with open(cache_file, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "schema_version": 3,
+                        "repos": [
+                            {
+                                "provider": "github",
+                                "origin_id": "github:github.com",
+                                "origin_label": "GitHub",
+                                "host": "github.com",
+                                "full_name": "user/alpha",
+                                "name": "alpha",
+                                "private": True,
+                                "visibility": "private",
+                                "size_kb": 123,
+                                "language": "Rust",
+                                "pushed_at": "2026-11-26T00:00:00Z",
+                            },
+                            {
+                                "provider": "gitlab",
+                                "origin_id": "gitlab:gitlab.com",
+                                "origin_label": "GitLab",
+                                "host": "gitlab.com",
+                                "full_name": "team/beta",
+                                "name": "beta",
+                                "private": False,
+                                "visibility": "public",
+                                "size_kb": 456,
+                                "language": "Go",
+                                "pushed_at": "2026-11-25T00:00:00Z",
+                            },
+                        ],
+                    },
+                    fh,
+                )
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                ui.render_list(dev_dir, os.path.join(tmp, "recent"), 5, cache_file, False, True, 130, "")
+            lines = buf.getvalue().splitlines()
+            kinds = [l.split("\t")[0] for l in lines]
+            ids = [l.split("\t")[1] for l in lines]
+            self.assertEqual(kinds, ["colheader", "local", "header", "remote"])
+            self.assertIn("alpha", ids)
+            self.assertIn("team/beta", ids)
+            self.assertNotIn("user/alpha", ids)
+
+
+class TestLLMHelpers(unittest.TestCase):
+    def test_summary_cache_and_semantic_search(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp}, clear=False):
+                llm.save_summary("github.com:user/foo", "abc1234", "Purpose: Demo app\nStack: Rust\nStatus: Active")
+                self.assertIn("Demo app", llm.get_cached_summary("github.com:user/foo", "abc1234"))
+                self.assertEqual(llm.get_cached_summary("github.com:user/foo", "different_sha"), "")
+
+                catalog = [
+                    {"kind": "remote", "id": "user/foo", "origin": "GitHub", "language": "Rust", "visibility": "public", "description": "", "topics": [], "summary_key": "github.com:user/foo"},
+                    {"kind": "local", "id": "bar", "origin": "local", "language": "Python", "visibility": "local", "description": "CSV parser", "topics": [], "summary_key": "local:bar"},
+                ]
+                with mock.patch.object(llm, "call_llm", return_value=(True, '[{"index": 1, "reason": "Python CSV parser"}]')):
+                    ok, res = llm.semantic_search_repos("csv tool", catalog)
+                    self.assertTrue(ok)
+                    self.assertEqual(len(res), 1)
+                    self.assertEqual(res[0]["id"], "bar")
+
+
+if __name__ == "__main__":
+    unittest.main()

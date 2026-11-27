@@ -1,0 +1,30 @@
+# Maintainer: ekky <christopher.talke@gmail.com>
+pkgname=dev-projects
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Full-width local + multi-forge Git repository picker and workspace launcher with LLM assistance"
+arch=('any')
+url="https://github.com/christopher-talke/dev-projects"
+license=('MIT')
+depends=('bash' 'python' 'fzf' 'git' 'jq')
+optdepends=(
+  'github-cli: GitHub & GHE auto-discovery and cloning'
+  'glab: GitLab auto-discovery and cloning'
+  'tea: Gitea & Codeberg auto-discovery'
+  'eza: enhanced file listing in detail view'
+)
+source=()
+
+package() {
+  local root="${startdir}/.."
+  install -Dm755 "$root/bin/dev-project" "$pkgdir/usr/bin/dev-project"
+  install -dm755 "$pkgdir/usr/lib/dev-project"
+  install -Dm644 "$root/lib/__init__.py" "$pkgdir/usr/lib/dev-project/__init__.py"
+  install -Dm644 "$root/lib/origins.py" "$pkgdir/usr/lib/dev-project/origins.py"
+  install -Dm644 "$root/lib/llm.py" "$pkgdir/usr/lib/dev-project/llm.py"
+  install -Dm644 "$root/lib/ui.py" "$pkgdir/usr/lib/dev-project/ui.py"
+  install -Dm755 "$root/lib/cli.py" "$pkgdir/usr/lib/dev-project/cli.py"
+  install -Dm644 "$root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$root/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 "$root/examples/config.json" "$pkgdir/usr/share/doc/$pkgname/config.example.json"
+}

@@ -1,0 +1,46 @@
+{
+  "projects_dir": "~/Projects/Dev",
+  "launcher": "auto",
+  "origins": [
+    {
+      "type": "gitlab",
+      "host": "gitlab.com",
+      "token_env": "GITLAB_TOKEN",
+      "protocol": "https"
+    },
+    {
+      "type": "bitbucket",
+      "username": "your-username",
+      "token_env": "BITBUCKET_APP_PASSWORD"
+    },
+    {
+      "type": "gitea",
+      "host": "git.example.com",
+      "name": "Homelab Gitea",
+      "token_cmd": "pass show gitea/token",
+      "protocol": "ssh"
+    },
+    {
+      "type": "codeberg",
+      "token_env": "CODEBERG_TOKEN"
+    },
+    {
+      "type": "forgejo",
+      "host": "forgejo.example.com",
+      "token_env": "FORGEJO_TOKEN"
+    },
+    {
+      "type": "azure",
+      "org": "my-org",
+      "token_env": "AZURE_DEVOPS_PAT"
+    },
+    {
+      "type": "sourcehut",
+      "token_env": "SOURCEHUT_TOKEN"
+    }
+  ],
+  "llm": {
+    "provider": "auto",
+    "model": ""
+  }
+}

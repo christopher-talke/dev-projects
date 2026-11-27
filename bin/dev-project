@@ -1,0 +1,591 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SELF_PATH="$(readlink -f "$0")"
+SELF_DIR="$(dirname "$SELF_PATH")"
+
+# Resolve Python CLI dispatcher (repo checkout, ~/.local/lib, or /usr/lib)
+resolve_cli() {
+  if [[ -n "${DEV_PROJECT_CLI:-}" && -f "$DEV_PROJECT_CLI" ]]; then
+    echo "$DEV_PROJECT_CLI"
+    return
+  fi
+  local candidates=(
+    "$SELF_DIR/../lib/cli.py"
+    "$HOME/.local/lib/dev-project/cli.py"
+    "/usr/lib/dev-project/cli.py"
+  )
+  for c in "${candidates[@]}"; do
+    if [[ -f "$c" ]]; then
+      echo "$c"
+      return
+    fi
+  done
+  echo "dev-project: unable to locate lib/cli.py" >&2
+  exit 1
+}
+
+CLI_PATH="$(resolve_cli)"
+
+cfg_get() {
+  python3 "$CLI_PATH" config-get "$1" 2>/dev/null || true
+}
+
+CFG_PROJECTS_DIR="$(cfg_get projects_dir)"
+if [[ -n "$CFG_PROJECTS_DIR" ]]; then
+  CFG_PROJECTS_DIR="${CFG_PROJECTS_DIR/#\~/$HOME}"
+fi
+
+DEV_DIR="${DEV_PROJECTS_DIR:-${CFG_PROJECTS_DIR:-$HOME/Projects/Dev}}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/dev-projects"
+STATE_FILE="$STATE_DIR/recent"
+REMOTE_CACHE_FILE="$STATE_DIR/remote-repos.json"
+REMOTE_CACHE_TTL="${DEV_REMOTE_CACHE_TTL:-300}"
+TOP_RECENT=5
+
+usage() {
+  cat <<'EOF'
+Usage: dev [options] [query]
+
+Full-width repository picker across local projects and remote Git origins
+(GitHub, GitLab, Bitbucket, Gitea, Forgejo, Codeberg, Azure DevOps, SourceHut),
+with pluggable workspace launchers and optional LLM assistance.
+
+Keys in picker:
+  ↑↓ / j k    Navigate repositories (basic info shown below)
+  i           Open detailed view for the highlighted repository
+  a           Generate/show cached AI summary for the highlighted repository
+  /           Enter search mode (Esc returns to browse mode)
+  Alt-i       Open detailed view while in search mode
+  Enter       Open local repo (or clone remote repo & open)
+  r / Ctrl-R  Refresh remote repositories from all origins
+  q / Esc     Clear filter or quit
+
+Options:
+  --list, -l             Print the formatted table without opening a picker
+  --refresh, -r          Force refresh the cached list of remote repositories
+  --origin, -o NAME      Filter to a specific remote origin/provider
+  --origins              Show detected origins, active LLM backend, and config path
+  --local                Show local projects only (skip remote repositories)
+  --launcher PRESET      Override launcher (auto, omarchy-hyprland, tmux, vscode,
+                         cursor, editor, print)
+  --print-path, -p       Print selected/cloned project path instead of launching
+  --ask QUERY            Semantic LLM search across local + remote repos
+  --summarize REPO       Generate/print AI summary for a repository
+  --brief PROJECT        Generate a "where you left off" catch-up brief for a local repo
+  --help, -h             Show this help message
+EOF
+}
+
+list_only=false
+fzf_list_mode=false
+refresh_remote=false
+refresh_cache_only=false
+show_origins=false
+include_remote=true
+origin_filter=""
+launcher_override=""
+ask_query=""
+summarize_target=""
+brief_target=""
+preview_mode=false
+detail_mode=false
+internal_args=()
+query_args=()
+
+while (($# > 0)); do
+  case "$1" in
+    --list|-l)
+      list_only=true
+      shift
+      ;;
+    --refresh|-r)
+      refresh_remote=true
+      shift
+      ;;
+    --origin|-o)
+      (($# < 2)) && { echo "Missing argument for $1" >&2; exit 1; }
+      origin_filter="$2"
+      shift 2
+      ;;
+    --origins)
+      show_origins=true
+      shift
+      ;;
+    --local|--no-remote)
+      include_remote=false
+      shift
+      ;;
+    --launcher)
+      (($# < 2)) && { echo "Missing argument for $1" >&2; exit 1; }
+      launcher_override="$2"
+      shift 2
+      ;;
+    --print-path|-p)
+      launcher_override="print"
+      shift
+      ;;
+    --ask)
+      (($# < 2)) && { echo "Missing argument for $1" >&2; exit 1; }
+      ask_query="$2"
+      shift 2
+      ;;
+    --summarize)
+      (($# < 2)) && { echo "Missing argument for $1" >&2; exit 1; }
+      summarize_target="$2"
+      shift 2
+      ;;
+    --brief)
+      (($# < 2)) && { echo "Missing argument for $1" >&2; exit 1; }
+      brief_target="$2"
+      shift 2
+      ;;
+    --_fzf-list)
+      fzf_list_mode=true
+      shift
+      ;;
+    --_refresh-cache)
+      refresh_cache_only=true
+      shift
+      ;;
+    --_preview)
+      preview_mode=true
+      shift
+      internal_args=("$@")
+      break
+      ;;
+    --_detail)
+      detail_mode=true
+      shift
+      internal_args=("$@")
+      break
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      query_args+=("$@")
+      break
+      ;;
+    *)
+      query_args+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [[ "$show_origins" == "true" ]]; then
+  python3 "$CLI_PATH" origins
+  exit 0
+fi
+
+if [[ "$refresh_cache_only" == "true" ]]; then
+  python3 "$CLI_PATH" fetch "$REMOTE_CACHE_FILE"
+  exit 0
+fi
+
+if [[ "$preview_mode" == "true" ]]; then
+  python3 "$CLI_PATH" preview "$DEV_DIR" "${internal_args[0]:-}" "${internal_args[1]:-}" "${internal_args[2]:-}"
+  exit 0
+fi
+
+if [[ "$detail_mode" == "true" ]]; then
+  python3 "$CLI_PATH" detail "$DEV_DIR" "${internal_args[0]:-}" "${internal_args[1]:-}" "${internal_args[2]:-}" "${internal_args[3]:-}"
+  exit 0
+fi
+
+ensure_remote_cache() {
+  [[ "$include_remote" == "true" ]] || return 0
+
+  if [[ "$refresh_remote" == "true" ]] || ! python3 "$CLI_PATH" schema-ok "$REMOTE_CACHE_FILE"; then
+    python3 "$CLI_PATH" fetch "$REMOTE_CACHE_FILE" || true
+    return 0
+  fi
+
+  local mtime now age
+  mtime="$(stat -c %Y "$REMOTE_CACHE_FILE" 2>/dev/null || echo 0)"
+  now="$(date +%s)"
+  age=$((now - mtime))
+  if (( age >= REMOTE_CACHE_TTL )); then
+    (
+      setsid "$SELF_PATH" --_refresh-cache </dev/null >/dev/null 2>&1 &
+    )
+  fi
+}
+
+if [[ -n "$ask_query" ]]; then
+  ensure_remote_cache
+  python3 "$CLI_PATH" ask "$DEV_DIR" "$STATE_FILE" "$REMOTE_CACHE_FILE" "$ask_query"
+  exit 0
+fi
+
+if [[ -n "$summarize_target" ]]; then
+  ensure_remote_cache
+  python3 "$CLI_PATH" summarize "$DEV_DIR" "$STATE_FILE" "$REMOTE_CACHE_FILE" "$summarize_target"
+  exit 0
+fi
+
+if [[ -n "$brief_target" ]]; then
+  python3 "$CLI_PATH" brief "$DEV_DIR" "$brief_target"
+  exit 0
+fi
+
+mkdir -p "$DEV_DIR"
+
+detect_term_width() {
+  if [[ -n "${FZF_COLUMNS:-}" && "${FZF_COLUMNS}" =~ ^[0-9]+$ && "${FZF_COLUMNS}" -gt 0 ]]; then
+    echo "$FZF_COLUMNS"
+    return
+  fi
+  if [[ -r /dev/tty ]]; then
+    local tty_cols=""
+    tty_cols="$(stty size </dev/tty 2>/dev/null | awk '{print $2}' || true)"
+    if [[ "$tty_cols" =~ ^[0-9]+$ && "$tty_cols" -gt 0 ]]; then
+      echo "$tty_cols"
+      return
+    fi
+  fi
+  if [[ -n "${COLUMNS:-}" && "${COLUMNS}" =~ ^[0-9]+$ && "${COLUMNS}" -gt 0 ]]; then
+    echo "$COLUMNS"
+    return
+  fi
+  local cols=""
+  cols="$(tput cols 2>/dev/null || true)"
+  if [[ "$cols" =~ ^[0-9]+$ && "$cols" -gt 0 ]]; then
+    echo "$cols"
+    return
+  fi
+  echo "120"
+}
+
+list_projects() {
+  local use_ansi="$1"
+  local include_remote_flag="$2"
+  local term_cols="$3"
+  python3 "$CLI_PATH" list \
+    "$DEV_DIR" "$STATE_FILE" "$TOP_RECENT" "$REMOTE_CACHE_FILE" \
+    "$use_ansi" "$include_remote_flag" "$term_cols" "$origin_filter"
+}
+
+record_recent() {
+  local name="$1"
+  mkdir -p "$STATE_DIR"
+  python3 - "$STATE_FILE" "$name" <<'PY'
+import os
+import sys
+import tempfile
+import time
+
+state_file, target = sys.argv[1], sys.argv[2]
+now = int(time.time())
+entries = {}
+
+if os.path.isfile(state_file):
+    try:
+        with open(state_file, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.rstrip("\n")
+                if "\t" not in line:
+                    continue
+                ts_str, name = line.split("\t", 1)
+                try:
+                    entries[name] = int(float(ts_str))
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+
+entries[target] = now
+ordered = sorted(entries.items(), key=lambda kv: -kv[1])
+
+dir_name = os.path.dirname(state_file)
+fd, tmp_path = tempfile.mkstemp(prefix=".recent.", dir=dir_name)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        for name, ts in ordered:
+            fh.write(f"{ts}\t{name}\n")
+    os.replace(tmp_path, state_file)
+except Exception:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
+PY
+}
+
+sh_quote() {
+  printf "'%s'" "${1//\'/\'\\\'\'}"
+}
+
+launch_project() {
+  local selected="$1"
+  local project_dir="$2"
+
+  local launcher="${launcher_override:-${DEV_LAUNCHER:-$(cfg_get launcher)}}"
+  local custom_cmd="$(cfg_get open_cmd)"
+  [[ -z "$launcher" ]] && launcher="auto"
+
+  if [[ -n "$custom_cmd" && -z "$launcher_override" && "$launcher" == "auto" ]]; then
+    launcher="custom"
+  fi
+
+  if [[ "$launcher" == "auto" ]]; then
+    if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && command -v hyprctl >/dev/null 2>&1 && command -v omarchy-agent >/dev/null 2>&1 && command -v code >/dev/null 2>&1; then
+      launcher="omarchy-hyprland"
+    elif command -v code >/dev/null 2>&1; then
+      launcher="vscode"
+    elif command -v tmux >/dev/null 2>&1 && [[ -n "${TMUX:-}" ]]; then
+      launcher="tmux"
+    else
+      launcher="print"
+    fi
+  fi
+
+  case "$launcher" in
+    print)
+      printf '%s\n' "$project_dir"
+      ;;
+    custom)
+      local expanded="${custom_cmd//\{dir\}/$(sh_quote "$project_dir")}"
+      expanded="${expanded//\{name\}/$(sh_quote "$selected")}"
+      eval "$expanded"
+      ;;
+    vscode)
+      if ! command -v code >/dev/null 2>&1; then
+        echo "VS Code (code) is not installed." >&2
+        exit 1
+      fi
+      (setsid code --new-window "$project_dir" </dev/null >/dev/null 2>&1 &)
+      ;;
+    cursor)
+      if ! command -v cursor >/dev/null 2>&1; then
+        echo "Cursor is not installed." >&2
+        exit 1
+      fi
+      (setsid cursor --new-window "$project_dir" </dev/null >/dev/null 2>&1 &)
+      ;;
+    editor)
+      cd "$project_dir"
+      exec "${EDITOR:-vi}" .
+      ;;
+    tmux)
+      local sess="${selected//[^a-zA-Z0-9_-]/_}"
+      if ! tmux has-session -t "$sess" 2>/dev/null; then
+        tmux new-session -ds "$sess" -c "$project_dir"
+      fi
+      if [[ -n "${TMUX:-}" ]]; then
+        tmux switch-client -t "$sess"
+      else
+        exec tmux attach-session -t "$sess"
+      fi
+      ;;
+    omarchy-hyprland)
+      if ! command -v code >/dev/null 2>&1; then
+        echo "VS Code (code) is not installed. Run: omarchy install editor vscode" >&2
+        exit 1
+      fi
+
+      if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && command -v hyprctl >/dev/null 2>&1; then
+        local occupied ws agent_addr
+        occupied="$(hyprctl workspaces -j | jq -r '.[] | select(.windows > 0) | .id')"
+        ws=5
+        while printf '%s\n' "$occupied" | grep -qx "$ws"; do
+          ws=$((ws + 1))
+        done
+
+        hyprctl dispatch "hl.dsp.focus({ workspace = \"$ws\" })" >/dev/null
+
+        (
+          setsid uwsm-app -- xdg-terminal-exec \
+            --dir="$project_dir" \
+            --app-id="dev.harness" \
+            --title="$selected — agent" \
+            -- bash -lc 'omarchy-agent --inline || exec bash' \
+            </dev/null >/dev/null 2>&1 &
+        )
+
+        agent_addr=""
+        for _ in $(seq 1 40); do
+          agent_addr="$(hyprctl clients -j 2>/dev/null | jq -r --argjson ws "$ws" '
+            [.[] | select(.workspace.id == $ws and .class == "dev.harness")] | last | .address // empty
+          ' || true)"
+          [[ -n "$agent_addr" ]] && break
+          sleep 0.1
+        done
+
+        if [[ -n "$agent_addr" ]]; then
+          hyprctl dispatch "hl.dsp.focus({ window = \"address:$agent_addr\" })" >/dev/null || true
+        fi
+
+        (
+          setsid uwsm-app -- code --new-window "$project_dir" \
+            </dev/null >/dev/null 2>&1 &
+        )
+      else
+        (
+          setsid uwsm-app -- xdg-terminal-exec \
+            --dir="$project_dir" \
+            --app-id="dev.harness" \
+            --title="$selected — agent" \
+            -- bash -lc 'omarchy-agent --inline || exec bash' \
+            </dev/null >/dev/null 2>&1 &
+        )
+        (
+          setsid uwsm-app -- code --new-window "$project_dir" \
+            </dev/null >/dev/null 2>&1 &
+        )
+      fi
+      ;;
+    *)
+      echo "Unknown launcher preset: $launcher" >&2
+      exit 1
+      ;;
+  esac
+}
+
+ensure_remote_cache
+TERM_COLS="$(detect_term_width)"
+
+if [[ "$fzf_list_mode" == "true" ]]; then
+  list_projects "true" "$include_remote" "$TERM_COLS"
+  exit 0
+fi
+
+if [[ "$list_only" == "true" ]]; then
+  use_ansi="false"
+  [[ -t 1 ]] && use_ansi="true"
+  projects_output="$(list_projects "$use_ansi" "$include_remote" "$TERM_COLS")"
+  if [[ -z "$projects_output" ]]; then
+    echo "No projects found" >&2
+    exit 1
+  fi
+  printf '%s\n' "$projects_output" | cut -f4- | tr -d '\t'
+  exit 0
+fi
+
+projects_output="$(list_projects "true" "$include_remote" "$TERM_COLS")"
+if [[ -z "$projects_output" ]]; then
+  echo "No projects found" >&2
+  exit 1
+fi
+
+query="${query_args[*]:-}"
+picked_kind=""
+picked_id=""
+picked_meta=""
+
+if [[ -n "$query" && -z "$origin_filter" && -d "$DEV_DIR/$query" ]]; then
+  picked_kind="local"
+  picked_id="$query"
+else
+  if ! command -v fzf >/dev/null 2>&1; then
+    echo "fzf is required for interactive selection" >&2
+    exit 1
+  fi
+
+  self_q="$(sh_quote "$SELF_PATH")"
+
+  reload_extra=""
+  [[ "$include_remote" == "false" ]] && reload_extra+=" --local"
+  [[ -n "$origin_filter" ]] && reload_extra+=" --origin $(sh_quote "$origin_filter")"
+
+  reload_refresh_cmd="$self_q --_fzf-list --refresh$reload_extra"
+  reload_resize_cmd="$self_q --_fzf-list$reload_extra"
+
+  browse_footer=" ↑↓/jk move  ·  / search  ·  i details  ·  a AI summary  ·  Enter open/clone  ·  r refresh  ·  q quit "
+  search_footer=" Search: type to filter  ·  Esc back to browse  ·  Alt-i details  ·  Enter open/clone "
+
+  fzf_args=(
+    --delimiter=$'\t'
+    --with-nth=4,5
+    --nth=1
+    --tabstop=1
+    --header-lines=1
+    --ansi
+    --no-sort
+    --no-input
+    --layout=reverse
+    --height=100%
+    --border=rounded
+    --border-label=" dev · repositories "
+    --prompt="search ❯ "
+    --footer="$browse_footer"
+    --preview="$self_q --_preview {1} {2} {3}"
+    --preview-window="down:5:wrap:border-top"
+    --bind="j:down"
+    --bind="k:up"
+    --bind="g:first"
+    --bind="G:last"
+    --bind="q:abort"
+    --bind="r:reload($reload_refresh_cmd)"
+    --bind="ctrl-r:reload($reload_refresh_cmd)"
+    --bind="resize:reload($reload_resize_cmd)"
+    --bind="i:transform:if [ {1} != header ]; then echo \"execute($self_q --_detail {1} {2} {3})\"; fi"
+    --bind="a:transform:if [ {1} != header ]; then echo \"execute($self_q --_detail {1} {2} {3} summarize)+refresh-preview\"; fi"
+    --bind="alt-i:transform:if [ {1} != header ]; then echo \"execute($self_q --_detail {1} {2} {3})\"; fi"
+    --bind="/:show-input+unbind(a,i,j,k,g,G,q,r,/)+change-footer($search_footer)"
+    --bind="esc:transform:if [ \"\$FZF_INPUT_STATE\" = \"enabled\" ]; then echo \"hide-input+rebind(a,i,j,k,g,G,q,r,/)+change-footer($browse_footer)\"; elif [ -n \"\$FZF_QUERY\" ]; then echo \"clear-query\"; else echo \"abort\"; fi"
+    --bind="enter:transform:if [ {1} != header ]; then echo accept; fi"
+  )
+
+  if [[ -n "$query" ]]; then
+    fzf_args+=(--query="$query" --select-1 --exit-0)
+  fi
+
+  picked="$(printf '%s\n' "$projects_output" | fzf "${fzf_args[@]}")" || exit 0
+  IFS=$'\t' read -r picked_kind picked_id picked_meta _ <<<"$picked"
+fi
+
+[[ -z "$picked_kind" || "$picked_kind" == "header" || "$picked_kind" == "colheader" || -z "$picked_id" ]] && exit 0
+
+selected=""
+project_dir=""
+
+if [[ "$picked_kind" == "local" ]]; then
+  selected="$picked_id"
+  project_dir="$DEV_DIR/$selected"
+  if [[ ! -d "$project_dir" ]]; then
+    echo "Project directory not found: $project_dir" >&2
+    exit 1
+  fi
+elif [[ "$picked_kind" == "remote" ]]; then
+  repo_json="$(printf '%s' "$picked_meta" | base64 -d)"
+  repo_full_name="$(printf '%s' "$repo_json" | jq -r '.full_name')"
+  repo_name="$(printf '%s' "$repo_json" | jq -r '.name')"
+  repo_host="$(printf '%s' "$repo_json" | jq -r '.host // "github.com"')"
+  repo_provider="$(printf '%s' "$repo_json" | jq -r '.provider // "github"')"
+  repo_auth_source="$(printf '%s' "$repo_json" | jq -r '.auth_source // ""')"
+  repo_clone_url="$(printf '%s' "$repo_json" | jq -r '.clone_url')"
+
+  selected="$repo_name"
+  if [[ -e "$DEV_DIR/$selected" ]]; then
+    selected="${repo_full_name//\//-}"
+  fi
+  project_dir="$DEV_DIR/$selected"
+  if [[ -e "$project_dir" ]]; then
+    echo "Target directory already exists: $project_dir" >&2
+    exit 1
+  fi
+
+  echo "Cloning $repo_full_name ($repo_provider) into $project_dir..." >&2
+  if [[ "$repo_provider" == "github" && "$repo_auth_source" == "gh" ]] && command -v gh >/dev/null 2>&1; then
+    if [[ "$repo_host" == "github.com" ]]; then
+      gh repo clone "$repo_full_name" "$project_dir"
+    else
+      gh repo clone "https://$repo_host/$repo_full_name" "$project_dir"
+    fi
+  elif [[ "$repo_provider" == "gitlab" && "$repo_auth_source" == "glab" ]] && command -v glab >/dev/null 2>&1; then
+    glab repo clone "$repo_full_name" "$project_dir"
+  else
+    git clone "$repo_clone_url" "$project_dir"
+  fi
+else
+  echo "Unknown project type: $picked_kind" >&2
+  exit 1
+fi
+
+record_recent "$selected"
+launch_project "$selected" "$project_dir"
