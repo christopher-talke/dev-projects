@@ -14,7 +14,8 @@ if _ROOT not in sys.path:
 
 from lib.llm import generate_catchup_brief, semantic_search_repos, summarize_repo  # noqa: E402
 from lib.origins import SCHEMA_VERSION, fetch_and_save_cache, load_config  # noqa: E402
-from lib.ui import collect_catalog, decode_meta, render_detail, render_list, render_preview, show_origins_info  # noqa: E402
+from lib.security import export_cyclonedx_sbom, scan_local_repo, scan_remote_repo  # noqa: E402
+from lib.ui import collect_catalog, decode_meta, render_audit, render_detail, render_list, render_preview, show_origins_info  # noqa: E402
 
 
 def cmd_ask(dev_dir: str, state_file: str, remote_cache_file: str, query: str):
@@ -82,6 +83,17 @@ def cmd_get_config_val(key: str):
         print(val)
 
 
+def _resolve_target(dev_dir: str, state_file: str, cache_file: str, target: str):
+    projects, remotes = collect_catalog(dev_dir, state_file, cache_file, include_remote=True)
+    for name, _st, _ct, lmeta in projects:
+        if name.lower() == target.lower() or (lmeta.get("full_name") or "").lower() == target.lower():
+            return ("local", name, lmeta)
+    for r in remotes:
+        if (r.get("full_name") or "").lower() == target.lower() or (r.get("name") or "").lower() == target.lower():
+            return ("remote", r["full_name"], r)
+    return (None, None, None)
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(1)
@@ -124,6 +136,33 @@ def main():
             sys.argv[5] if len(sys.argv) > 5 else "",
             auto_summarize=(len(sys.argv) > 6 and sys.argv[6] == "summarize"),
         )
+    elif cmd == "audit":
+        render_audit(
+            sys.argv[2],
+            sys.argv[3] if len(sys.argv) > 3 else "",
+            sys.argv[4] if len(sys.argv) > 4 else "",
+            sys.argv[5] if len(sys.argv) > 5 else "",
+            auto_ai=(len(sys.argv) > 6 and sys.argv[6] == "ai"),
+        )
+    elif cmd == "audit-target":
+        import base64
+
+        dev_dir, state_file, cache_file, target = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+        auto_ai = len(sys.argv) > 6 and sys.argv[6] == "ai"
+        kind, item_id, meta = _resolve_target(dev_dir, state_file, cache_file, target)
+        if not kind:
+            sys.stderr.write(f"Repository not found: {target}\n")
+            sys.exit(1)
+        meta_b64 = base64.b64encode(json.dumps(meta, separators=(",", ":")).encode("utf-8")).decode("ascii")
+        render_audit(dev_dir, kind, item_id, meta_b64, auto_ai=auto_ai)
+    elif cmd == "sbom":
+        dev_dir, state_file, cache_file, target = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+        kind, item_id, meta = _resolve_target(dev_dir, state_file, cache_file, target)
+        if not kind:
+            sys.stderr.write(f"Repository not found: {target}\n")
+            sys.exit(1)
+        rep = scan_local_repo(os.path.join(dev_dir, item_id), check_osv=False) if kind == "local" else scan_remote_repo(meta, check_osv=False)
+        print(json.dumps(export_cyclonedx_sbom(rep), indent=2))
     elif cmd == "origins":
         show_origins_info()
     elif cmd == "ask":

@@ -16,7 +16,7 @@ import time
 import tty
 import unicodedata
 
-from .llm import detect_llm_backend, generate_catchup_brief, get_cached_summary, summarize_repo
+from .llm import detect_llm_backend, generate_catchup_brief, get_cached_summary, summarize_repo, triage_security_report
 from .origins import (
     PROVIDER_LABELS,
     discover_origins,
@@ -27,6 +27,7 @@ from .origins import (
     read_git_remotes,
     rel_time,
 )
+from .security import scan_local_repo, scan_remote_repo
 
 
 def project_mtime(path: str) -> float:
@@ -1220,10 +1221,218 @@ def render_detail(dev_dir: str, kind: str, item_id: str, meta_b64: str, auto_sum
                 position="top",
             )
             return True
+        if ch == b"S":
+            start_task_fn(
+                tag="security_audit",
+                label="Running SAST scan, SBOM inventory & OSV CVE check...",
+                worker_fn=lambda: _build_audit_body(
+                    scan_local_repo(os.path.join(dev_dir, item_id)) if kind == "local" else scan_remote_repo(meta),
+                    compact=True,
+                ),
+                title="✦ Security Audit (SAST / SBOM)",
+                color=YELLOW,
+                position="top",
+            )
+            return True
         return False
 
-    hint = "a AI summary  ·  b catch-up brief" if kind == "local" else "a AI summary"
+    hint = "a AI summary  ·  b brief  ·  S security audit" if kind == "local" else "a AI summary  ·  S security audit"
     _run_pager(entries, open_url=open_url, extra_handler=on_key, extra_hint=hint, initial_tasks=initial_tasks)
+
+
+def _sev_badge(sev: str) -> str:
+    BOLD = "\033[1m"
+    RED = "\033[31m"
+    YELLOW = "\033[33m"
+    CYAN = "\033[36m"
+    GREEN = "\033[32m"
+    DIM = "\033[2m"
+    RESET = "\033[0m"
+    if sev == "CRITICAL":
+        return f"{BOLD}{RED}{sev:<8}{RESET}"
+    if sev == "HIGH":
+        return f"{RED}{sev:<8}{RESET}"
+    if sev == "MEDIUM":
+        return f"{YELLOW}{sev:<8}{RESET}"
+    if sev == "LOW":
+        return f"{CYAN}{sev:<8}{RESET}"
+    if sev == "CLEAN":
+        return f"{GREEN}{sev}{RESET}"
+    return f"{DIM}{sev:<8}{RESET}"
+
+
+def _build_audit_body(report: dict, compact: bool = False) -> list:
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    CYAN = "\033[36m"
+    GREEN = "\033[32m"
+    YELLOW = "\033[33m"
+    RED = "\033[31m"
+    MAGENTA = "\033[35m"
+    RESET = "\033[0m"
+
+    def kv(label: str, val: str) -> tuple[str, str]:
+        return format_kv_row(label, val, key_width=12, color=CYAN)
+
+    counts = report.get("counts") or {}
+    findings = report.get("findings") or []
+    packages = report.get("packages") or []
+    vulns = report.get("vulns") or []
+    ecos = report.get("ecosystems") or {}
+    risk = report.get("risk") or "CLEAN"
+
+    risk_color = GREEN if risk == "CLEAN" else (CYAN if risk == "LOW" else (YELLOW if risk == "MEDIUM" else RED))
+    sast_summary = (
+        f"{RED}{counts.get('CRITICAL', 0)} critical{RESET}  ·  "
+        f"{RED}{counts.get('HIGH', 0)} high{RESET}  ·  "
+        f"{YELLOW}{counts.get('MEDIUM', 0)} medium{RESET}  ·  "
+        f"{CYAN}{counts.get('LOW', 0)} low{RESET}"
+    )
+    eco_summary = (
+        f"{len(packages)} packages (" + ", ".join(f"{k}: {v}" for k, v in sorted(ecos.items())) + ")"
+        if packages
+        else f"{DIM}no dependency manifests detected{RESET}"
+    )
+    cve_summary = (
+        f"{RED}{len(vulns)} known advisories (OSV.dev){RESET}"
+        if vulns
+        else (f"{GREEN}0 known advisories{RESET}" if packages else f"{DIM}—{RESET}")
+    )
+
+    out: list = []
+    if compact:
+        out.append("")
+        out.append(f"  {BOLD}{YELLOW}✦ Security Audit (SAST / SBOM){RESET}")
+        out.append("__RULE__")
+
+    out.append(kv("Risk Level", f"{BOLD}{risk_color}{risk}{RESET}"))
+    out.append(kv("Scope", str(report.get("scope") or "")))
+    out.append(kv("Scanned", f"{report.get('files_scanned', 0)} files  ·  manifests: {', '.join(report.get('manifests') or []) or 'none'}"))
+    out.append(kv("SAST", sast_summary))
+    out.append(kv("SBOM", eco_summary))
+    out.append(kv("CVEs", cve_summary))
+    out.append(kv("Scanners", ", ".join(report.get("scanners") or [])))
+
+    # SAST Findings section
+    out.append("")
+    out.append(f"  {BOLD}SAST Findings ({len(findings)}){RESET}")
+    out.append("__RULE__")
+    if not findings:
+        out.append(f"  {GREEN}No dodgy patterns, secrets, or suspicious install hooks detected.{RESET}")
+    else:
+        limit = 15 if compact else 60
+        for f in findings[:limit]:
+            loc = f"{f['file']}:{f['line']}"
+            out.append((f"  {_sev_badge(f['severity'])}  {BOLD}{f['rule']}{RESET}  {DIM}{loc}{RESET}", "            "))
+            out.append((f"            {f['title']}", "            "))
+            if f.get("snippet"):
+                out.append((f"            {DIM}{f['snippet']}{RESET}", "            "))
+        if len(findings) > limit:
+            out.append(f"  {DIM}... and {len(findings) - limit} more findings{RESET}")
+
+    # OSV Vulnerabilities section
+    if vulns:
+        out.append("")
+        out.append(f"  {BOLD}{RED}Known Vulnerabilities (OSV.dev · {len(vulns)}){RESET}")
+        out.append("__RULE__")
+        for v in vulns[:30]:
+            out.append(
+                (
+                    f"  {RED}{v['id']:<20}{RESET}  {MAGENTA}{v['ecosystem']:<10}{RESET}  {v['package']}@{v['version']}",
+                    "                        ",
+                )
+            )
+        if len(vulns) > 30:
+            out.append(f"  {DIM}... and {len(vulns) - 30} more advisories{RESET}")
+
+    # SBOM inventory preview
+    if packages and not compact:
+        out.append("")
+        out.append(f"  {BOLD}SBOM Dependencies ({len(packages)}){RESET}  {DIM}(export CycloneDX JSON: dev --sbom {report.get('target')}){RESET}")
+        out.append("__RULE__")
+        direct = [p for p in packages if p.get("direct")]
+        shown = (direct or packages)[:40]
+        name_w = min(40, max((len(p["name"]) for p in shown), default=20) + 2)
+        for p in shown:
+            tag = "" if p.get("direct") else f"  {DIM}(transitive){RESET}"
+            out.append(
+                f"  {MAGENTA}{p['ecosystem']:<10}{RESET}  {p['name'].ljust(name_w)}  {DIM}{(p.get('version') or '—'):<16}{RESET}{tag}"
+            )
+        if len(packages) > len(shown):
+            out.append(f"  {DIM}... and {len(packages) - len(shown)} more dependencies (run `dev --sbom` for full CycloneDX JSON){RESET}")
+
+    return out
+
+
+def render_audit(dev_dir: str, kind: str, item_id: str, meta_b64: str, auto_ai: bool = False):
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    CYAN = "\033[36m"
+    YELLOW = "\033[33m"
+    RESET = "\033[0m"
+
+    meta = decode_meta(meta_b64)
+    full_name = meta.get("full_name") or item_id
+    open_url = meta.get("html_url") or ""
+    llm_info = detect_llm_backend()
+    llm_desc = llm_info.get("provider", "LLM")
+    if llm_info.get("model"):
+        llm_desc = f"{llm_desc} ({llm_info['model']})"
+
+    subtitle = "local repository" if kind == "local" else f"{meta.get('origin_label') or 'remote'} · pre-clone triage"
+    entries: list = [
+        f"  {BOLD}{YELLOW}Security Audit{RESET}  ·  {BOLD}{CYAN}{full_name}{RESET}  {DIM}({subtitle}){RESET}",
+        "__RULE__",
+    ]
+
+    report_holder: dict = {"report": None}
+
+    def run_scan_worker() -> list:
+        rep = scan_local_repo(os.path.join(dev_dir, item_id)) if kind == "local" else scan_remote_repo(meta)
+        report_holder["report"] = rep
+        body = _build_audit_body(rep, compact=False)
+        if auto_ai:
+            ok, ai_text = triage_security_report(rep)
+            body = _wrap_tagged_section("ai_triage", _format_ai_block("✦ AI Security Triage", ai_text, ok, CYAN)) + [""] + body
+        return body
+
+    def run_ai_triage_worker() -> list:
+        rep = report_holder.get("report")
+        if rep is None:
+            rep = scan_local_repo(os.path.join(dev_dir, item_id)) if kind == "local" else scan_remote_repo(meta)
+            report_holder["report"] = rep
+        ok, ai_text = triage_security_report(rep)
+        return _format_ai_block("✦ AI Security Triage", ai_text, ok, CYAN)
+
+    initial_tasks = [
+        {
+            "tag": "audit_scan",
+            "label": (
+                f"Running SAST, SBOM, OSV CVE check & AI triage ({llm_desc})..."
+                if auto_ai
+                else "Running SAST scan, SBOM inventory & OSV.dev CVE check..."
+            ),
+            "worker_fn": run_scan_worker,
+            "title": "",
+            "color": YELLOW,
+            "position": "bottom",
+        }
+    ]
+
+    def on_key(ch: bytes, start_task_fn) -> bool:
+        if ch in (b"a", b"A"):
+            start_task_fn(
+                tag="ai_triage",
+                label=f"Combing through findings with {llm_desc}...",
+                worker_fn=run_ai_triage_worker,
+                title="✦ AI Security Triage",
+                color=CYAN,
+                position="top",
+            )
+            return True
+        return False
+
+    _run_pager(entries, open_url=open_url, extra_handler=on_key, extra_hint="a AI security triage", initial_tasks=initial_tasks)
 
 
 def show_origins_info():

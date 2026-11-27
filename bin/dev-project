@@ -55,6 +55,7 @@ Keys in picker:
   ↑↓ / j k    Navigate repositories (basic info shown below)
   i           Open detailed view for the highlighted repository
   a           Generate/show cached AI summary for the highlighted repository
+  S           Run SAST/SBOM security audit (with optional LLM triage)
   /           Enter search mode (Esc returns to browse mode)
   Alt-i       Open detailed view while in search mode
   Enter       Open local repo (or clone remote repo & open)
@@ -70,6 +71,8 @@ Options:
   --launcher PRESET      Override launcher (auto, omarchy-hyprland, tmux, vscode,
                          cursor, editor, print)
   --print-path, -p       Print selected/cloned project path instead of launching
+  --audit REPO           Run SAST/SBOM/OSV security audit (add --ai for LLM triage)
+  --sbom REPO            Export a CycloneDX 1.5 JSON SBOM for a local or remote repo
   --ask QUERY            Semantic LLM search across local + remote repos
   --summarize REPO       Generate/print AI summary for a repository
   --brief PROJECT        Generate a "where you left off" catch-up brief for a local repo
@@ -88,8 +91,12 @@ launcher_override=""
 ask_query=""
 summarize_target=""
 brief_target=""
+audit_target=""
+audit_with_ai=false
+sbom_target=""
 preview_mode=false
 detail_mode=false
+audit_mode=false
 internal_args=()
 query_args=()
 
@@ -140,6 +147,20 @@ while (($# > 0)); do
       brief_target="$2"
       shift 2
       ;;
+    --audit)
+      (($# < 2)) && { echo "Missing argument for $1" >&2; exit 1; }
+      audit_target="$2"
+      shift 2
+      ;;
+    --ai)
+      audit_with_ai=true
+      shift
+      ;;
+    --sbom)
+      (($# < 2)) && { echo "Missing argument for $1" >&2; exit 1; }
+      sbom_target="$2"
+      shift 2
+      ;;
     --_fzf-list)
       fzf_list_mode=true
       shift
@@ -156,6 +177,12 @@ while (($# > 0)); do
       ;;
     --_detail)
       detail_mode=true
+      shift
+      internal_args=("$@")
+      break
+      ;;
+    --_audit)
+      audit_mode=true
       shift
       internal_args=("$@")
       break
@@ -196,6 +223,11 @@ if [[ "$detail_mode" == "true" ]]; then
   exit 0
 fi
 
+if [[ "$audit_mode" == "true" ]]; then
+  python3 "$CLI_PATH" audit "$DEV_DIR" "${internal_args[0]:-}" "${internal_args[1]:-}" "${internal_args[2]:-}" "${internal_args[3]:-}"
+  exit 0
+fi
+
 ensure_remote_cache() {
   [[ "$include_remote" == "true" ]] || return 0
 
@@ -229,6 +261,20 @@ fi
 
 if [[ -n "$brief_target" ]]; then
   python3 "$CLI_PATH" brief "$DEV_DIR" "$brief_target"
+  exit 0
+fi
+
+if [[ -n "$audit_target" ]]; then
+  ensure_remote_cache
+  ai_flag=""
+  [[ "$audit_with_ai" == "true" ]] && ai_flag="ai"
+  python3 "$CLI_PATH" audit-target "$DEV_DIR" "$STATE_FILE" "$REMOTE_CACHE_FILE" "$audit_target" "$ai_flag"
+  exit 0
+fi
+
+if [[ -n "$sbom_target" ]]; then
+  ensure_remote_cache
+  python3 "$CLI_PATH" sbom "$DEV_DIR" "$STATE_FILE" "$REMOTE_CACHE_FILE" "$sbom_target"
   exit 0
 fi
 
@@ -495,7 +541,7 @@ else
   reload_refresh_cmd="$self_q --_fzf-list --refresh$reload_extra"
   reload_resize_cmd="$self_q --_fzf-list$reload_extra"
 
-  browse_footer=" ↑↓/jk move  ·  / search  ·  i details  ·  a AI summary  ·  Enter open/clone  ·  r refresh  ·  q quit "
+  browse_footer=" ↑↓/jk move  ·  / search  ·  i details  ·  a AI  ·  S audit  ·  Enter open/clone  ·  r refresh  ·  q quit "
   search_footer=" Search: type to filter  ·  Esc back to browse  ·  Alt-i details  ·  Enter open/clone "
 
   fzf_args=(
@@ -525,9 +571,10 @@ else
     --bind="resize:reload($reload_resize_cmd)"
     --bind="i:transform:if [ {1} != header ]; then echo \"execute($self_q --_detail {1} {2} {3})\"; fi"
     --bind="a:transform:if [ {1} != header ]; then echo \"execute($self_q --_detail {1} {2} {3} summarize)+refresh-preview\"; fi"
+    --bind="S:transform:if [ {1} != header ]; then echo \"execute($self_q --_audit {1} {2} {3})\"; fi"
     --bind="alt-i:transform:if [ {1} != header ]; then echo \"execute($self_q --_detail {1} {2} {3})\"; fi"
-    --bind="/:show-input+unbind(a,i,j,k,g,G,q,r,/)+change-footer($search_footer)"
-    --bind="esc:transform:if [ \"\$FZF_INPUT_STATE\" = \"enabled\" ]; then echo \"hide-input+rebind(a,i,j,k,g,G,q,r,/)+change-footer($browse_footer)\"; elif [ -n \"\$FZF_QUERY\" ]; then echo \"clear-query\"; else echo \"abort\"; fi"
+    --bind="/:show-input+unbind(a,i,j,k,g,G,q,r,S,/)+change-footer($search_footer)"
+    --bind="esc:transform:if [ \"\$FZF_INPUT_STATE\" = \"enabled\" ]; then echo \"hide-input+rebind(a,i,j,k,g,G,q,r,S,/)+change-footer($browse_footer)\"; elif [ -n \"\$FZF_QUERY\" ]; then echo \"clear-query\"; else echo \"abort\"; fi"
     --bind="enter:transform:if [ {1} != header ]; then echo accept; fi"
   )
 

@@ -22,6 +22,7 @@ package() {
   install -Dm644 "$root/lib/__init__.py" "$pkgdir/usr/lib/dev-project/__init__.py"
   install -Dm644 "$root/lib/origins.py" "$pkgdir/usr/lib/dev-project/origins.py"
   install -Dm644 "$root/lib/llm.py" "$pkgdir/usr/lib/dev-project/llm.py"
+  install -Dm644 "$root/lib/security.py" "$pkgdir/usr/lib/dev-project/security.py"
   install -Dm644 "$root/lib/ui.py" "$pkgdir/usr/lib/dev-project/ui.py"
   install -Dm755 "$root/lib/cli.py" "$pkgdir/usr/lib/dev-project/cli.py"
   install -Dm644 "$root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"

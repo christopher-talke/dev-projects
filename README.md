@@ -18,6 +18,10 @@ A fast, zero-dependency, full-width terminal repository picker and workspace lau
   - Parallel fetching with local atomic caching (5-minute TTL + background refresh).
 - **Pluggable workspace launchers:**
   - `auto` (default), `omarchy-hyprland`, `tmux`, `vscode`, `cursor`, `editor`, `print` (`--print-path`), or a custom `open_cmd`.
+- **Built-in SAST / SBOM / OSV Security Audit (`S` in picker or detail view):**
+  - Scans local repos (full tree) or remote repos (pre-clone manifests & install scripts) for supply-chain traps (`package.json` `preinstall`/`postinstall`, `.vscode/tasks.json` `runOn: folderOpen`, `curl | sh`, reverse shells, obfuscated `eval`, Trojan Source bidi Unicode, hardcoded secrets, webhook exfiltration, dangerous sinks). Automatically merges `gitleaks` if installed.
+  - Extracts multi-ecosystem SBOMs (npm, PyPI, Cargo, Go, Composer), exports **CycloneDX 1.5 JSON** (`dev --sbom <repo>`), and runs batch CVE lookups against **OSV.dev**.
+  - Press **`a`** inside the audit view (or pass `dev --audit <repo> --ai`) for **LLM Security Triage** that separates real threats from false positives with exact `file:line` references.
 - **Optional LLM support (pluggable backend):**
   - **`a` (AI Repo Summary):** Generates a cached 3-line summary (`Purpose`, `Stack`, `Status`) for any local or remote repo from its file tree, README, and recent commits — fills in missing descriptions automatically in the bottom preview bar.
   - **`--ask "<query>"`:** Natural-language semantic search across all local + remote repos (e.g., `dev --ask "that rust screen recorder"`).
@@ -60,6 +64,7 @@ cd packaging && makepkg -si
 | `/` | Enter search mode (`Esc` returns to browse mode keeping filter; second `Esc` clears filter) |
 | `i` (or `Alt-i` while searching) | Open detailed view (`i` / `q` / `Esc` closes, `o` opens URL, `a` AI summary, `b` catch-up brief) |
 | `a` | Generate / view cached AI summary |
+| `S` | Run SAST/SBOM/OSV security audit (press `a` inside for LLM triage) |
 | `Enter` | Open local repo (or clone remote repo into `~/Projects/Dev` and open) |
 | `r` / `Ctrl-R` | Force refresh remote origins |
 | `q` / `Esc` | Quit |
@@ -76,6 +81,11 @@ dev --origins                    # Inspect detected origins & active LLM backend
 dev --refresh                    # Force refresh remote cache
 dev --print-path                 # Print selected/cloned directory path
 dev --launcher tmux              # Override launcher preset
+
+# Security & SBOM commands
+dev --audit cozy-voxel-farm      # SAST + SBOM + OSV.dev CVE audit
+dev --audit voxel-meadow --ai    # Pre-clone remote audit + LLM security triage
+dev --sbom cozy-voxel-farm       # Export CycloneDX 1.5 JSON SBOM to stdout
 
 # LLM commands
 dev --ask "three.js meadow app"  # Natural-language repo finder

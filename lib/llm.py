@@ -367,6 +367,52 @@ def generate_catchup_brief(dev_dir: str, project_name: str) -> tuple[bool, str]:
     return call_llm(ctx, system=system)
 
 
+def triage_security_report(report: dict) -> tuple[bool, str]:
+    """Use the configured LLM to comb through SAST findings, SBOM, and OSV CVEs."""
+    findings = report.get("findings") or []
+    vulns = report.get("vulns") or []
+    ecos = report.get("ecosystems") or {}
+    manifests = report.get("manifests") or []
+
+    f_lines = []
+    for f in findings[:30]:
+        f_lines.append(
+            f"[{f['severity']}] {f['rule']} @ {f['file']}:{f['line']} — {f['title']} | snippet: {f['snippet']}"
+        )
+    v_lines = []
+    for v in vulns[:25]:
+        v_lines.append(f"{v['id']} in {v['ecosystem']}:{v['package']}@{v['version']}")
+
+    eco_str = ", ".join(f"{k} ({v})" for k, v in sorted(ecos.items())) or "none"
+    ctx = (
+        f"Target: {report.get('target')}\n"
+        f"Scope: {report.get('scope')}\n"
+        f"Files scanned: {report.get('files_scanned')}\n"
+        f"Manifests: {', '.join(manifests) or '(none)'}\n"
+        f"SBOM ecosystems: {eco_str} (total {len(report.get('packages') or [])} packages)\n"
+        f"Initial risk level: {report.get('risk')}\n\n"
+        f"SAST Findings ({len(findings)} total, showing up to 30):\n"
+        + ("\n".join(f_lines) if f_lines else "(none)")
+        + f"\n\nOSV Vulnerabilities ({len(vulns)} total, showing up to 25):\n"
+        + ("\n".join(v_lines) if v_lines else "(none)")
+    )
+
+    system = (
+        "You are an application security engineer triaging an automated SAST/SBOM scan of a repository "
+        "for a developer deciding whether it is safe to install, run, or open. "
+        "Distinguish real malicious/dodgy patterns (backdoors, exfiltration, trojanized install hooks, "
+        "VS Code auto-run traps, leaked live secrets) from likely benign false positives (normal dev scripts, "
+        "legitimate build tools). Reference exact file:line locations when relevant. "
+        "Output plain text ONLY (no markdown, no **, no backticks, no headers, no bullets), "
+        "exactly 4 short labeled lines:\n"
+        "Verdict: <SAFE | REVIEW | CAUTION | DANGEROUS> — <one crisp sentence bottom line>\n"
+        "Red Flags: <most important real risks or why the flagged items look benign>\n"
+        "Supply Chain: <assessment of install hooks, dependencies, and OSV CVEs>\n"
+        "Action: <concrete next step before installing or running>"
+    )
+    return call_llm(ctx, system=system, timeout=45)
+
+
 def semantic_search_repos(query: str, catalog: list[dict]) -> tuple[bool, list[dict] | str]:
     if not catalog:
         return (False, "No repositories available to search.")
