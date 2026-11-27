@@ -760,8 +760,26 @@ def _run_pager(entries: list, open_url: str = "", extra_handler=None, extra_hint
         tty_out.close()
 
 
+def _style_markdown_inline(text: str) -> str:
+    """Convert inline markdown (**bold**, `code`, [label](url)) into clean ANSI text."""
+    BOLD = "\033[1m"
+    CYAN = "\033[36m"
+    RESET = "\033[0m"
+    # [label](url) -> label (url)
+    text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1 (\2)", text)
+    # `code` -> cyan text without backticks
+    text = re.sub(r"`([^`]+)`", lambda m: f"{CYAN}{m.group(1)}{RESET}", text)
+    # **bold** or __bold__ -> ANSI bold without asterisks/underscores
+    text = re.sub(r"\*\*([^*]+)\*\*", lambda m: f"{BOLD}{m.group(1)}{RESET}", text)
+    text = re.sub(r"__([^_]+)__", lambda m: f"{BOLD}{m.group(1)}{RESET}", text)
+    # *italic* -> plain text (avoid stray asterisks)
+    text = re.sub(r"(?<!\w)\*([^*]+)\*(?!\w)", r"\1", text)
+    return text
+
+
 def _format_ai_block(title: str, text: str, ok: bool, color: str) -> list:
     BOLD = "\033[1m"
+    DIM = "\033[2m"
     CYAN = "\033[36m"
     RED = "\033[31m"
     RESET = "\033[0m"
@@ -769,16 +787,36 @@ def _format_ai_block(title: str, text: str, ok: bool, color: str) -> list:
     if not ok:
         block.append((f"  {RED}{text}{RESET}", "  "))
         return block
+
     for raw in text.splitlines():
         s = raw.strip()
         if not s:
-            block.append("")
             continue
-        m = re.match(r"^([A-Za-z][A-Za-z0-9 _-]{1,14}):\s+(.*)$", s)
-        if m:
-            block.append(format_kv_row(m.group(1), m.group(2), key_width=12, color=CYAN))
+        if s.startswith("```"):
+            continue
+        # Strip markdown heading prefixes (e.g. ### Heading)
+        hm = re.match(r"^#{1,6}\s+(.*)$", s)
+        if hm:
+            heading = _style_markdown_inline(hm.group(1).strip())
+            block.append((f"  {BOLD}{heading}{RESET}", "  "))
+            continue
+
+        # Detect optional bullet or numbered list prefix
+        is_bullet = bool(re.match(r"^(?:[-*•]|\d+[.)])\s+", s))
+        stripped = re.sub(r"^(?:[-*•]|\d+[.)])\s+", "", s)
+
+        # Match `**Label:** value`, `**Label**: value`, or `Label: value`
+        kv_m = re.match(r"^(?:\*\*|__)?([A-Za-z][A-Za-z0-9 _-]{1,18}?)(?:\*\*|__)?:(?:\*\*|__)?\s+(.*)$", stripped)
+        if kv_m:
+            label = kv_m.group(1).strip()
+            val = _style_markdown_inline(kv_m.group(2).strip())
+            block.append(format_kv_row(label, val, key_width=12, color=CYAN))
+        elif is_bullet:
+            val = _style_markdown_inline(stripped)
+            block.append((f"  {DIM}·{RESET}  {val}", "     "))
         else:
-            block.append((f"  {s}", "  "))
+            val = _style_markdown_inline(stripped)
+            block.append((f"  {val}", "  "))
     return block
 
 

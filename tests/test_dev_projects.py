@@ -263,5 +263,24 @@ class TestWrappingAndAlignment(unittest.TestCase):
         self.assertEqual(len(set(val_starts)), 1, f"Misaligned value columns: {val_starts}")
 
 
+    def test_ai_block_strips_markdown_and_aligns_kv(self):
+        raw_md = (
+            "### Catch-Up\n"
+            "- **Direction:** Working on `CLAUDE.md` and **layout** polish.\n"
+            "2. **State:** Branch `main` has 3 modified files.\n"
+            "- **Next:** Commit changes and push.\n"
+            "- Extra bullet point with `inline` code\n"
+        )
+        block = ui._format_ai_block("✦ Where You Left Off", raw_md, True, "\033[32m")
+        rendered = "\n".join(ui.ANSI_ANY_RE.sub("", e[0] if isinstance(e, tuple) else e) for e in block)
+        self.assertNotIn("**", rendered)
+        self.assertNotIn("`", rendered)
+        self.assertNotIn("###", rendered)
+        self.assertIn("Direction:", rendered)
+        self.assertIn("State:", rendered)
+        self.assertIn("Next:", rendered)
+        self.assertIn("·  Extra bullet point with inline code", rendered)
+
+
 if __name__ == "__main__":
     unittest.main()

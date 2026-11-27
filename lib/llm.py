@@ -322,7 +322,8 @@ def summarize_repo(dev_dir: str, kind: str, item_id: str, meta: dict, force: boo
 
     system = (
         "You summarize software repositories concisely for a terminal developer dashboard. "
-        "Output plain text (no markdown headers or code fences), exactly 3 short labeled lines:\n"
+        "Output plain text ONLY (no markdown, no **, no backticks, no headers, no bullet points), "
+        "exactly 3 short labeled lines:\n"
         "Purpose: <one crisp sentence on what this project does>\n"
         "Stack: <key languages, frameworks, and architecture>\n"
         "Status: <one crisp sentence on where work recently left off>"
@@ -356,9 +357,12 @@ def generate_catchup_brief(dev_dir: str, project_name: str) -> tuple[bool, str]:
         f"Last 12 commits:\n{commits or '(none)'}\n"
     )
     system = (
-        "You write concise 'where you left off' catch-up briefs for a developer returning to a codebase. "
-        "Keep it under 12 lines of plain text with clear bullet points: "
-        "1) Recent direction, 2) Current uncommitted/branch state, 3) Logical next step."
+        "You write concise 'where you left off' catch-up briefs for a terminal developer dashboard. "
+        "Output plain text ONLY (no markdown, no **, no backticks, no headers, no bullets or numbering), "
+        "exactly 3 short labeled lines:\n"
+        "Direction: <one or two crisp sentences on recent work direction>\n"
+        "State: <one crisp sentence on current branch, uncommitted edits, or stashes>\n"
+        "Next: <one crisp sentence on the most logical next step>"
     )
     return call_llm(ctx, system=system)
 
